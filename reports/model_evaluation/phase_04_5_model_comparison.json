@@ -1,0 +1,318 @@
+{
+  "generated_at": "2026-11-26T14:24:06.902135+00:00",
+  "metric_disclaimer": "Recall@Top-K and PU Average Precision measure known-positive retrieval among UNLABELED records and do NOT establish confirmed benign precision or overall accuracy.",
+  "models": {
+    "frequency_baseline": {
+      "artifact_path": "C:\\Users\\koyya\\OneDrive\\\u30c9\u30ad\u30e5\u30e1\u30f3\u30c8\\3rd Year ARR UNI\\2nd Term ARR UNI\\Machine Learning\\Projectz\\Cyber Black LogX\\ml\\saved_models\\phase_04_3\\frequency_baseline.joblib",
+      "artifact_size_mb": 0.0006,
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 0,
+            "recall": 0.0
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 5,
+            "recall": 0.0476
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 24,
+            "recall": 0.2286
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 73,
+            "recall": 0.6952
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.079647,
+        "score_summary": {
+          "confirmed_positives_median": 4.8893,
+          "confirmed_positives_p90": 5.9459,
+          "unlabeled_median": 2.5585,
+          "unlabeled_p90": 5.4823
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 2.87,
+        "inference_seconds": 0.0022
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 0,
+            "recall": 0.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 1,
+            "recall": 0.0095
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 1,
+            "recall": 0.0095
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 10,
+            "recall": 0.0952
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.001497,
+        "score_summary": {
+          "confirmed_positives_median": 4.7815,
+          "confirmed_positives_p90": 5.2419,
+          "unlabeled_median": 2.5703,
+          "unlabeled_p90": 6.4938
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 2.18,
+        "inference_seconds": 0.0773
+      }
+    },
+    "isolation_forest": {
+      "artifact_path": "C:\\Users\\koyya\\OneDrive\\\u30c9\u30ad\u30e5\u30e1\u30f3\u30c8\\3rd Year ARR UNI\\2nd Term ARR UNI\\Machine Learning\\Projectz\\Cyber Black LogX\\ml\\saved_models\\phase_04_3\\isolation_forest.joblib",
+      "artifact_size_mb": 1.9673,
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 4,
+            "recall": 0.0381
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 49,
+            "recall": 0.4667
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 73,
+            "recall": 0.6952
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 76,
+            "recall": 0.7238
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.215494,
+        "score_summary": {
+          "confirmed_positives_median": 0.1162,
+          "confirmed_positives_p90": 0.1457,
+          "unlabeled_median": -0.0802,
+          "unlabeled_p90": 0.0743
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 7.75,
+        "inference_seconds": 0.3491
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 0,
+            "recall": 0.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 5,
+            "recall": 0.0476
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 41,
+            "recall": 0.3905
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 54,
+            "recall": 0.5143
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.001867,
+        "score_summary": {
+          "confirmed_positives_median": 0.0822,
+          "confirmed_positives_p90": 0.128,
+          "unlabeled_median": -0.062,
+          "unlabeled_p90": 0.1133
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 2.72,
+        "inference_seconds": 7.8914
+      }
+    },
+    "pu_bagging_decision_tree": {
+      "artifact_path": "C:\\Users\\koyya\\OneDrive\\\u30c9\u30ad\u30e5\u30e1\u30f3\u30c8\\3rd Year ARR UNI\\2nd Term ARR UNI\\Machine Learning\\Projectz\\Cyber Black LogX\\ml\\saved_models\\phase_04_4\\pu_bagging_decision_tree.joblib",
+      "artifact_size_mb": 0.0393,
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 38,
+            "recall": 0.3619
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.988754,
+        "score_summary": {
+          "confirmed_positives_median": 0.9996,
+          "confirmed_positives_p90": 0.9997,
+          "unlabeled_median": 0.0,
+          "unlabeled_p90": 0.0
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 35.57,
+        "inference_seconds": 0.0261
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.630549,
+        "score_summary": {
+          "confirmed_positives_median": 0.9996,
+          "confirmed_positives_p90": 0.9997,
+          "unlabeled_median": 0.0,
+          "unlabeled_p90": 0.0
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 917.2,
+        "inference_seconds": 0.6307
+      }
+    },
+    "pu_bagging_random_forest": {
+      "artifact_path": "C:\\Users\\koyya\\OneDrive\\\u30c9\u30ad\u30e5\u30e1\u30f3\u30c8\\3rd Year ARR UNI\\2nd Term ARR UNI\\Machine Learning\\Projectz\\Cyber Black LogX\\ml\\saved_models\\phase_04_4\\pu_bagging_random_forest.joblib",
+      "artifact_size_mb": 3.0969,
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 38,
+            "recall": 0.3619
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.994657,
+        "score_summary": {
+          "confirmed_positives_median": 0.9609,
+          "confirmed_positives_p90": 0.9678,
+          "unlabeled_median": 0.027,
+          "unlabeled_p90": 0.1107
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 35.78,
+        "inference_seconds": 3.4915
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.739665,
+        "score_summary": {
+          "confirmed_positives_median": 0.8589,
+          "confirmed_positives_p90": 0.9673,
+          "unlabeled_median": 0.0289,
+          "unlabeled_p90": 0.1107
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 1075.92,
+        "inference_seconds": 6.3957
+      }
+    }
+  }
+}

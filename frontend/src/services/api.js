@@ -1,0 +1,557 @@
+import axios from 'axios';
+import { supabase } from './supabase';
+
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? '/api' : 'http://localhost:5000/api');
+
+const apiClient = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 15000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+/**
+ * Attach the current Supabase session access token to every outgoing request.
+ */
+apiClient.interceptors.request.use(
+  async (config) => {
+    if (supabase) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        config.headers = config.headers || {};
+        config.headers.Authorization = `Bearer ${session.access_token}`;
+      }
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+let refreshPromise = null;
+
+/**
+ * Extract a user-facing error message from an Axios/API error across
+ * `{ detail, message, error }` payload shapes.
+ */
+export function extractApiErrorMessage(err, fallback = 'An unexpected error occurred.') {
+  const data = err?.response?.data;
+  if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail;
+  if (typeof data?.message === 'string' && data.message.trim()) return data.message;
+  if (typeof data?.error === 'string' && data.error.trim()) return data.error;
+  if (typeof err?.message === 'string' && err.message.trim()) return err.message;
+  return fallback;
+}
+
+/**
+ * Deduplicate concurrent Supabase session refreshes into a single in-flight request.
+ * Signs out only when the refresh fails due to an invalid/expired refresh token.
+ */
+export async function refreshSessionSingleFlight() {
+  if (!supabase) return null;
+  if (refreshPromise) return refreshPromise;
+
+  refreshPromise = (async () => {
+    try {
+      const {
+        data: { session },
+        error: refreshError,
+      } = await supabase.auth.refreshSession();
+      if (!refreshError && session?.access_token) {
+        setAuthToken(session.access_token);
+        return session.access_token;
+      }
+      const msg = String(refreshError?.message || '').toLowerCase();
+      if (
+        refreshError &&
+        (refreshError.status === 400 ||
+          refreshError.status === 401 ||
+          msg.includes('invalid refresh token') ||
+          msg.includes('refresh token') ||
+          msg.includes('expired') ||
+          msg.includes('not found'))
+      ) {
+        setAuthToken(null);
+        await supabase.auth.signOut().catch(() => {});
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+/**
+ * Refresh expired Supabase sessions once on 401 (single-flight) and surface clear
+ * backend connectivity/error messages.
+ */
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalRequest = error?.config;
+
+    if (
+      error?.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retry &&
+      supabase
+    ) {
+      originalRequest._retry = true;
+      const freshToken = await refreshSessionSingleFlight();
+      if (freshToken) {
+        originalRequest.headers = originalRequest.headers || {};
+        originalRequest.headers.Authorization = `Bearer ${freshToken}`;
+        return apiClient(originalRequest);
+      }
+    }
+
+    const data = error?.response?.data;
+    const extracted =
+      (typeof data?.detail === 'string' && data.detail.trim() && data.detail) ||
+      (typeof data?.message === 'string' && data.message.trim() && data.message) ||
+      (typeof data?.error === 'string' && data.error.trim() && data.error);
+
+    if (extracted) {
+      error.message = extracted;
+    } else if (!error?.response && (error?.code === 'ERR_NETWORK' || error?.message === 'Network Error')) {
+      error.message = `Unable to reach the backend API (${API_BASE_URL}). Verify the Flask server is running and retry.`;
+    }
+
+    return Promise.reject(error);
+  }
+);
+
+/**
+ * Manually set or clear the default Authorization header when needed.
+ */
+export const setAuthToken = (token) => {
+  if (token) {
+    apiClient.defaults.headers.common.Authorization = `Bearer ${token}`;
+  } else {
+    delete apiClient.defaults.headers.common.Authorization;
+  }
+};
+
+export const fetchHealth = async () => {
+  const response = await apiClient.get('/health');
+  return response.data;
+};
+
+export const fetchDatabaseHealth = async () => {
+  const response = await apiClient.get('/health/db');
+  return response.data;
+};
+
+export const fetchProjectInfo = async () => {
+  const response = await apiClient.get('/info');
+  return response.data;
+};
+
+export const loginWithIdentifierApi = async (identifier, password) => {
+  const response = await apiClient.post('/v1/auth/login', {
+    identifier,
+    password,
+  });
+  return response.data;
+};
+
+export const registerAccountApi = async (payload) => {
+  const response = await apiClient.post('/v1/auth/register', payload);
+  return response.data;
+};
+
+export const fetchAuthMe = async () => {
+  const response = await apiClient.get('/v1/auth/me');
+  return response.data;
+};
+
+export const fetchProfile = async () => {
+  const response = await apiClient.get('/v1/profile');
+  return response.data;
+};
+
+export const updateProfileApi = async (payload) => {
+  const response = await apiClient.put('/v1/profile', payload);
+  return response.data;
+};
+
+export const fetchDashboardSummary = async () => {
+  const response = await apiClient.get('/v1/dashboard/summary');
+  return response.data;
+};
+
+export const fetchDashboardTimeline = async (range = '24h') => {
+  const response = await apiClient.get('/v1/dashboard/activity-timeline', {
+    params: { range },
+  });
+  return response.data;
+};
+
+export const fetchDashboardRiskDistribution = async () => {
+  const response = await apiClient.get('/v1/dashboard/risk-distribution');
+  return response.data;
+};
+
+export const fetchDashboardRecentAlerts = async (limit = 10) => {
+  const response = await apiClient.get('/v1/dashboard/recent-alerts', {
+    params: { limit },
+  });
+  return response.data;
+};
+
+export const fetchDashboardRecentIncidents = async (limit = 10) => {
+  const response = await apiClient.get('/v1/dashboard/recent-incidents', {
+    params: { limit },
+  });
+  return response.data;
+};
+
+export const uploadLogFileApi = async (file, onUploadProgress) => {
+  const formData = new FormData();
+  formData.append('file', file);
+  const response = await apiClient.post('/v1/logs/upload', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 60000,
+    onUploadProgress,
+  });
+  return response.data;
+};
+
+export const fetchSampleLogsApi = async () => {
+  const response = await apiClient.get('/v1/logs/sample');
+  return response.data;
+};
+
+export const fetchLogJobsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/logs/jobs', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchLogJobDetailsApi = async (jobId, params = {}, options = {}) => {
+  const response = await apiClient.get(`/v1/logs/jobs/${jobId}`, { params, signal: options.signal });
+  return response.data;
+};
+
+export const downloadLogJobFileApi = async (jobId) => {
+  const response = await apiClient.get(`/v1/logs/jobs/${jobId}/download`, {
+    responseType: 'blob',
+  });
+  return response.data;
+};
+
+export const deleteLogJobApi = async (jobId) => {
+  const response = await apiClient.delete(`/v1/logs/jobs/${jobId}`);
+  return response.data;
+};
+
+export const fetchThreatDetectionSummaryApi = async () => {
+  const response = await apiClient.get('/v1/threat-detection/summary');
+  return response.data;
+};
+
+export const fetchThreatDetectionResultsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/threat-detection/results', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchThreatDetectionResultDetailsApi = async (detectionId) => {
+  const response = await apiClient.get(`/v1/threat-detection/results/${detectionId}`);
+  return response.data;
+};
+
+export const runThreatDetectionApi = async () => {
+  const response = await apiClient.post('/v1/threat-detection/run', {}, { timeout: 60000 });
+  return response.data;
+};
+
+export const fetchThreatDetectionMlAnalysisApi = async () => {
+  const response = await apiClient.get('/v1/threat-detection/analysis');
+  return response.data;
+};
+
+export const fetchRiskAssessmentSummaryApi = async () => {
+  const response = await apiClient.get('/v1/risk-assessment/summary');
+  return response.data;
+};
+
+export const fetchRiskAssessmentDistributionApi = async () => {
+  const response = await apiClient.get('/v1/risk-assessment/distribution');
+  return response.data;
+};
+
+export const fetchRiskAssessmentResultsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/risk-assessment/results', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchRiskAssessmentDetailsApi = async (assessmentId) => {
+  const response = await apiClient.get(`/v1/risk-assessment/results/${assessmentId}`);
+  return response.data;
+};
+
+export const fetchRecommendationsSummaryApi = async () => {
+  const response = await apiClient.get('/v1/recommendations/summary');
+  return response.data;
+};
+
+export const fetchRecommendationsDistributionApi = async () => {
+  const response = await apiClient.get('/v1/recommendations/distribution');
+  return response.data;
+};
+
+export const fetchRecommendationsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/recommendations', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchRecommendationDetailsApi = async (recommendationId) => {
+  const response = await apiClient.get(`/v1/recommendations/${recommendationId}`);
+  return response.data;
+};
+
+export const generateRecommendationsApi = async (alertId = null) => {
+  const response = await apiClient.post(
+    '/v1/recommendations/generate',
+    alertId ? { alert_id: alertId } : {},
+    { timeout: 60000 }
+  );
+  return response.data;
+};
+
+export const updateRecommendationStatusApi = async (
+  recommendationId,
+  status,
+  analystNotes = undefined
+) => {
+  const payload = { status };
+  if (analystNotes !== undefined) {
+    payload.analyst_notes = analystNotes;
+  }
+  const response = await apiClient.patch(
+    `/v1/recommendations/${recommendationId}/status`,
+    payload
+  );
+  return response.data;
+};
+
+export const fetchIncidentsSummaryApi = async () => {
+  const response = await apiClient.get('/v1/incidents/summary');
+  return response.data;
+};
+
+export const fetchIncidentsDistributionApi = async () => {
+  const response = await apiClient.get('/v1/incidents/distribution');
+  return response.data;
+};
+
+export const fetchIncidentsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/incidents', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchIncidentDetailsApi = async (incidentId) => {
+  const response = await apiClient.get(`/v1/incidents/${incidentId}`);
+  return response.data;
+};
+
+export const createIncidentApi = async (payload) => {
+  const response = await apiClient.post('/v1/incidents', payload);
+  return response.data;
+};
+
+export const updateIncidentStatusApi = async (
+  incidentId,
+  status,
+  resolutionSummary = undefined
+) => {
+  const payload = { status };
+  if (resolutionSummary !== undefined) {
+    payload.resolution_summary = resolutionSummary;
+  }
+  const response = await apiClient.patch(`/v1/incidents/${incidentId}/status`, payload);
+  return response.data;
+};
+
+export const addIncidentNoteApi = async (incidentId, noteContent) => {
+  const response = await apiClient.post(`/v1/incidents/${incidentId}/notes`, {
+    note_content: noteContent,
+  });
+  return response.data;
+};
+
+export const assignIncidentApi = async (incidentId, assignedTo) => {
+  const response = await apiClient.patch(`/v1/incidents/${incidentId}/assignment`, {
+    assigned_to: assignedTo,
+  });
+  return response.data;
+};
+
+export const fetchReportsSummaryApi = async () => {
+  const response = await apiClient.get('/v1/reports/summary');
+  return response.data;
+};
+
+export const fetchReportsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/reports', { params, signal: options.signal });
+  return response.data;
+};
+
+export const generateReportApi = async (payload) => {
+  const response = await apiClient.post('/v1/reports/generate', payload, {
+    timeout: 60000,
+  });
+  return response.data;
+};
+
+export const fetchReportPreviewApi = async (reportId) => {
+  const response = await apiClient.get(`/v1/reports/${reportId}/preview`);
+  return response.data;
+};
+
+export const downloadReportPdfApi = async (reportId) => {
+  const response = await apiClient.get(`/v1/reports/${reportId}/export/pdf`, {
+    responseType: 'blob',
+    timeout: 60000,
+  });
+  return response.data;
+};
+
+export const downloadReportCsvApi = async (reportId) => {
+  const response = await apiClient.get(`/v1/reports/${reportId}/export/csv`, {
+    responseType: 'blob',
+    timeout: 60000,
+  });
+  return response.data;
+};
+
+export const deleteReportApi = async (reportId) => {
+  const response = await apiClient.delete(`/v1/reports/${reportId}`);
+  return response.data;
+};
+
+export const fetchProfileAccountApi = async () => {
+  const response = await apiClient.get('/v1/profile/account');
+  return response.data;
+};
+
+export const deleteAccountApi = async (confirmation = 'DELETE') => {
+  const response = await apiClient.delete('/v1/profile/account', {
+    data: { confirmation },
+  });
+  return response.data;
+};
+
+export const fetchProfilePreferencesApi = async () => {
+  const response = await apiClient.get('/v1/profile/preferences');
+  return response.data;
+};
+
+export const updateProfilePreferencesApi = async (payload) => {
+  const response = await apiClient.patch('/v1/profile/preferences', payload);
+  return response.data;
+};
+
+export const uploadProfileAvatarApi = async (file, onUploadProgress) => {
+  const formData = new FormData();
+  formData.append('file', file);
+  const response = await apiClient.post('/v1/profile/avatar', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress,
+  });
+  return response.data;
+};
+
+export const removeProfileAvatarApi = async () => {
+  const response = await apiClient.delete('/v1/profile/avatar');
+  return response.data;
+};
+
+export const fetchProfileActivityApi = async (limit = 20) => {
+  const response = await apiClient.get('/v1/profile/activity', { params: { limit } });
+  return response.data;
+};
+
+export const fetchSettingsApi = async () => {
+  const response = await apiClient.get('/v1/settings');
+  return response.data;
+};
+
+export const updateGeneralSettingsApi = async (payload) => {
+  const response = await apiClient.patch('/v1/settings/general', payload);
+  return response.data;
+};
+
+export const updateAppearanceSettingsApi = async (payload) => {
+  const response = await apiClient.patch('/v1/settings/appearance', payload);
+  return response.data;
+};
+
+export const updateNotificationSettingsApi = async (payload) => {
+  const response = await apiClient.patch('/v1/settings/notifications', payload);
+  return response.data;
+};
+
+export const updateApplicationSettingsApi = async (payload) => {
+  const response = await apiClient.patch('/v1/settings/application', payload);
+  return response.data;
+};
+
+export const resetSettingsApi = async (section = null) => {
+  const response = await apiClient.post('/v1/settings/reset', section ? { section } : {});
+  return response.data;
+};
+
+export const fetchThreatIntelSummaryApi = async () => {
+  const response = await apiClient.get('/v1/threat-intelligence/summary');
+  return response.data;
+};
+
+export const fetchThreatIntelHistoryApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/threat-intelligence/history', { params, signal: options.signal });
+  return response.data;
+};
+
+export const fetchThreatIntelDetailsApi = async (lookupId) => {
+  const response = await apiClient.get(`/v1/threat-intelligence/${lookupId}`);
+  return response.data;
+};
+
+export const lookupThreatIntelIpApi = async (ipAddress, investigationType = 'manual') => {
+  const response = await apiClient.post('/v1/threat-intelligence/lookup', {
+    ip_address: ipAddress,
+    investigation_type: investigationType,
+  });
+  return response.data;
+};
+
+export const bulkLookupThreatIntelApi = async (ipAddresses) => {
+  const response = await apiClient.post('/v1/threat-intelligence/bulk-lookup', {
+    ip_addresses: ipAddresses,
+  });
+  return response.data;
+};
+
+export const refreshThreatIntelLookupApi = async (lookupId) => {
+  const response = await apiClient.post(`/v1/threat-intelligence/${lookupId}/refresh`);
+  return response.data;
+};
+
+export const bulkAlertActionApi = async (payload) => {
+  const response = await apiClient.post('/v1/alerts/bulk-action', payload);
+  return response.data;
+};
+
+export const bulkRecommendationActionApi = async (payload) => {
+  const response = await apiClient.post('/v1/recommendations/bulk-action', payload);
+  return response.data;
+};
+
+export default apiClient;

@@ -1,0 +1,166 @@
+{
+  "ntlm_prevalence": {
+    "val_positives_ntlm": 105,
+    "val_positives_total": 105,
+    "val_unlabeled_ntlm": 168,
+    "val_unlabeled_total": 3672,
+    "test_positives_ntlm": 105,
+    "test_positives_total": 105,
+    "test_unlabeled_ntlm": 7076,
+    "test_unlabeled_total": 152628
+  },
+  "diagnostic_models_without_ntlm": {
+    "pu_decision_tree_no_ntlm": {
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 36,
+            "recall": 0.3429
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.975035,
+        "score_summary": {
+          "confirmed_positives_median": 0.9976,
+          "confirmed_positives_p90": 0.9976,
+          "unlabeled_median": 0.0,
+          "unlabeled_p90": 0.0
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 35.07,
+        "inference_seconds": 0.034
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.423771,
+        "score_summary": {
+          "confirmed_positives_median": 0.9976,
+          "confirmed_positives_p90": 0.9976,
+          "unlabeled_median": 0.0,
+          "unlabeled_p90": 0.0
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 616.42,
+        "inference_seconds": 0.7426
+      }
+    },
+    "pu_random_forest_no_ntlm": {
+      "validation": {
+        "total_records": 3777,
+        "confirmed_positives": 105,
+        "unlabeled_records": 3672,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 38,
+            "confirmed_positives_retrieved": 38,
+            "recall": 0.3619
+          },
+          "top_5pct": {
+            "k_records": 189,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 378,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 755,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.994588,
+        "score_summary": {
+          "confirmed_positives_median": 0.9424,
+          "confirmed_positives_p90": 0.9572,
+          "unlabeled_median": 0.0404,
+          "unlabeled_p90": 0.2101
+        },
+        "positive_base_rate": 0.0278,
+        "ap_lift_over_random": 35.78,
+        "inference_seconds": 2.7729
+      },
+      "test": {
+        "total_records": 152733,
+        "confirmed_positives": 105,
+        "unlabeled_records": 152628,
+        "recall_at_k": {
+          "top_1pct": {
+            "k_records": 1527,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_5pct": {
+            "k_records": 7637,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_10pct": {
+            "k_records": 15273,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          },
+          "top_20pct": {
+            "k_records": 30547,
+            "confirmed_positives_retrieved": 105,
+            "recall": 1.0
+          }
+        },
+        "pu_average_precision_retrieval_only": 0.719971,
+        "score_summary": {
+          "confirmed_positives_median": 0.7927,
+          "confirmed_positives_p90": 0.9558,
+          "unlabeled_median": 0.0413,
+          "unlabeled_p90": 0.2093
+        },
+        "positive_base_rate": 0.000687,
+        "ap_lift_over_random": 1047.27,
+        "inference_seconds": 11.3074
+      }
+    }
+  }
+}
