@@ -25,10 +25,9 @@ backend/tests/
 /reports/
 /scripts/
 
-# Non-production ML artifacts (keep ml/saved_models/production/)
+# Non-production ML artifacts (keep ml/saved_models/production/ and ml/training/ required for joblib unpickling)
 ml/saved_models/archive/
 ml/saved_models/experiments/
-ml/training/
 
 # Secrets & local environment files
 .env
