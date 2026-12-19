@@ -18,12 +18,12 @@ backend/.pytest_cache/
 *.py[cod]
 *.log
 
-# Tests, documentation, and local scripts
-tests/
+# Tests, documentation, and local scripts (anchored to root so frontend/src/components/reports/ is preserved)
+/tests/
 backend/tests/
-docs/
-reports/
-scripts/
+/docs/
+/reports/
+/scripts/
 
 # Non-production ML artifacts (keep ml/saved_models/production/)
 ml/saved_models/archive/
