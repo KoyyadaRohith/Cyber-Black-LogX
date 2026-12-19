@@ -51,11 +51,14 @@ dataset/training/**
 *.parquet
 *.feather
 
-# ML model binaries
+# ML model binaries (keep only the 11 production inference artifacts)
 ml/saved_models/**
 !ml/saved_models/.gitkeep
+!ml/saved_models/production/
+!ml/saved_models/production/**
 *.pkl
 *.joblib
+!ml/saved_models/production/*.joblib
 *.h5
 *.onnx
 

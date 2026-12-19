@@ -16,6 +16,7 @@ import uuid
 from database.repositories.supabase_repository import SupabaseRepository
 from services.alert_service import AlertService
 from services.profile_service import ProfileService
+from services.storage_service import LOG_UPLOADS_BUCKET, StorageService, is_supabase_storage_enabled
 from services.threat_detection import build_alert_records
 
 ALLOWED_EXTENSIONS = {".log", ".csv", ".txt"}
@@ -228,16 +229,70 @@ class LogAnalysisService:
         sample_dir: Path | None = None,
         threat_intel_service: Any | None = None,
         profile_service: ProfileService | None = None,
+        storage_service: StorageService | None = None,
+        use_supabase_storage: bool | None = None,
     ) -> None:
         self.repo = repo or SupabaseRepository()
         self.alert_service = alert_service or AlertService(repo=self.repo)
         self.threat_intel_service = threat_intel_service
         self.profile_service = profile_service or ProfileService(repo=self.repo)
+        self.storage_service = storage_service or StorageService()
+        self.use_supabase_storage = (
+            is_supabase_storage_enabled()
+            if use_supabase_storage is None
+            else bool(use_supabase_storage)
+        )
         project_root = Path(__file__).resolve().parents[2]
         configured_root = os.getenv("UPLOAD_ROOT", "").strip()
         default_upload_root = Path(configured_root) if configured_root else (project_root / "backend" / "uploads")
         self.upload_root = upload_root or default_upload_root
         self.sample_dir = sample_dir or (project_root / "dataset" / "processed" / "LANL" / "auth")
+
+    def validate_upload_metadata(
+        self,
+        filename: str,
+        file_size_bytes: int | None = None,
+        mime_type: str | None = None,
+    ) -> tuple[str, str]:
+        if not filename or not str(filename).strip():
+            raise ValueError("A log file is required.")
+
+        clean_name = sanitize_filename(filename)
+        ext = Path(clean_name).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported file extension '{ext or 'none'}'. Allowed formats: .log, .csv, .txt."
+            )
+
+        clean_mime = (mime_type or "").strip().lower().split(";")[0]
+        if clean_mime and (
+            clean_mime.startswith(DISALLOWED_MIME_PREFIXES)
+            or clean_mime in DISALLOWED_MIME_TYPES
+        ):
+            raise ValueError(f"Unsupported file MIME type '{clean_mime}'.")
+
+        if file_size_bytes is not None:
+            if file_size_bytes <= 0:
+                raise ValueError("Uploaded log file is empty.")
+            if file_size_bytes > MAX_FILE_SIZE_BYTES:
+                raise ValueError("Uploaded file exceeds the 100 MB maximum size limit.")
+        return clean_name, ext
+
+    def init_signed_upload(
+        self,
+        user_id: str,
+        filename: str,
+        file_size_bytes: int | None = None,
+        mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name, _ext = self.validate_upload_metadata(filename, file_size_bytes, mime_type)
+        if not self.use_supabase_storage:
+            return {"upload_mode": "direct_multipart", "filename": clean_name}
+
+        stored_name = f"{uuid.uuid4().hex}_{clean_name}"
+        object_path = StorageService.build_user_object_path(user_id, stored_name)
+        signed = self.storage_service.create_signed_upload_url(LOG_UPLOADS_BUCKET, object_path)
+        return {"upload_mode": "supabase_signed_url", "filename": clean_name, **signed}
 
     def validate_upload(
         self,
@@ -533,19 +588,53 @@ class LogAnalysisService:
             )
         return parsed_rows
 
-    def _store_uploaded_file(self, user_id: str, clean_name: str, raw_bytes: bytes) -> tuple[str, Path]:
+    def _store_uploaded_file(
+        self,
+        user_id: str,
+        clean_name: str,
+        raw_bytes: bytes,
+        mime_type: str | None = None,
+    ) -> tuple[str, Path | None]:
+        stored_name = f"{uuid.uuid4().hex}_{clean_name}"
+        if self.use_supabase_storage:
+            object_path = StorageService.build_user_object_path(user_id, stored_name)
+            content_type = (mime_type or "text/plain").split(";")[0]
+            self.storage_service.upload_bytes(LOG_UPLOADS_BUCKET, object_path, raw_bytes, content_type=content_type)
+            return object_path, None
+
         user_dir = (self.upload_root / sanitize_filename(user_id)).resolve()
         root_resolved = self.upload_root.resolve()
         if root_resolved not in user_dir.parents and user_dir != root_resolved:
             raise ValueError("Invalid user storage path.")
         user_dir.mkdir(parents=True, exist_ok=True)
 
-        stored_name = f"{uuid.uuid4().hex}_{clean_name}"
         target_path = (user_dir / stored_name).resolve()
         if user_dir not in target_path.parents:
             raise ValueError("Path traversal detected.")
         target_path.write_bytes(raw_bytes)
         return stored_name, target_path
+
+    def process_from_storage(
+        self,
+        user_id: str,
+        storage_path: str,
+        filename: str,
+        mime_type: str | None = None,
+        email: str | None = None,
+    ) -> dict[str, Any]:
+        verified_path = StorageService.verify_user_object_path(user_id, storage_path)
+        self.validate_upload_metadata(filename, None, mime_type)
+        raw_bytes = self.storage_service.download_bytes(LOG_UPLOADS_BUCKET, verified_path)
+        if raw_bytes is None:
+            raise LookupError("Uploaded log file not found in Supabase Storage.")
+        return self.upload_and_process(
+            user_id=user_id,
+            filename=filename,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+            email=email,
+            existing_stored_ref=verified_path,
+        )
 
     def upload_and_process(
         self,
@@ -554,6 +643,7 @@ class LogAnalysisService:
         raw_bytes: bytes,
         mime_type: str | None = None,
         email: str | None = None,
+        existing_stored_ref: str | None = None,
     ) -> dict[str, Any]:
         clean_name, ext = self.validate_upload(filename, raw_bytes, mime_type)
         text = self._decode_text(raw_bytes)
@@ -570,7 +660,10 @@ class LogAnalysisService:
         if not valid_rows:
             raise ValueError("No valid log records could be parsed from the uploaded file.")
 
-        stored_name, _target_path = self._store_uploaded_file(user_id, clean_name, raw_bytes)
+        if existing_stored_ref:
+            stored_name = existing_stored_ref
+        else:
+            stored_name, _target_path = self._store_uploaded_file(user_id, clean_name, raw_bytes, mime_type=mime_type)
 
         # Ensure the user's profile row exists before inserting into log_analysis_jobs (FK -> profiles.id).
         self.profile_service.get_or_create_profile(user_id=user_id, email=email)
@@ -772,13 +865,20 @@ class LogAnalysisService:
 
         stored = job.get("stored_filename")
         if stored:
-            user_dir = (self.upload_root / sanitize_filename(user_id)).resolve()
-            target = (user_dir / stored).resolve()
-            try:
-                if user_dir in target.parents and target.is_file():
-                    target.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if "/" in str(stored):
+                try:
+                    verified = StorageService.verify_user_object_path(user_id, str(stored))
+                    self.storage_service.delete_object(LOG_UPLOADS_BUCKET, verified)
+                except Exception:
+                    pass
+            else:
+                user_dir = (self.upload_root / sanitize_filename(user_id)).resolve()
+                target = (user_dir / stored).resolve()
+                try:
+                    if user_dir in target.parents and target.is_file():
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         return self.repo.delete_for_user("log_analysis_jobs", job_id, user_id)
 
@@ -899,15 +999,29 @@ class LogAnalysisService:
             "offset": offset,
         }
 
-    def get_downloadable_file(self, job_id: str, user_id: str) -> tuple[Path, str] | None:
+    def get_downloadable_content(self, job_id: str, user_id: str) -> tuple[bytes | Path, str] | None:
         job = self.repo.get_by_id_for_user("log_analysis_jobs", job_id, user_id)
         if job is None or not job.get("stored_filename"):
             return None
+        stored = str(job["stored_filename"])
+        orig_name = str(job.get("dataset_name") or "logs.txt")
+        if "/" in stored:
+            verified = StorageService.verify_user_object_path(user_id, stored)
+            raw = self.storage_service.download_bytes(LOG_UPLOADS_BUCKET, verified)
+            if raw is None:
+                return None
+            return raw, orig_name
         user_dir = (self.upload_root / sanitize_filename(user_id)).resolve()
-        target = (user_dir / str(job["stored_filename"])).resolve()
+        target = (user_dir / stored).resolve()
         if user_dir not in target.parents or not target.exists():
             return None
-        return target, str(job.get("dataset_name") or "logs.txt")
+        return target, orig_name
+
+    def get_downloadable_file(self, job_id: str, user_id: str) -> tuple[Path, str] | None:
+        found = self.get_downloadable_content(job_id, user_id)
+        if found is None or isinstance(found[0], bytes):
+            return None
+        return found[0], found[1]
 
     def build_sample_csv(self, max_rows: int = 20) -> dict[str, Any]:
         """Build a real CSV sample from existing Phase 03/04 processed dataset resources."""

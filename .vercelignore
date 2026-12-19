@@ -1,0 +1,44 @@
+# Datasets & local training artifacts (14.45 GB)
+dataset/
+
+# Virtual environments & dependencies
+.venv/
+venv/
+env/
+backend/.venv/
+node_modules/
+frontend/node_modules/
+
+# Local uploads, logs, and caches
+backend/uploads/
+backend/logs/
+.pytest_cache/
+backend/.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*.log
+
+# Tests, documentation, and local scripts
+tests/
+backend/tests/
+docs/
+reports/
+scripts/
+
+# Non-production ML artifacts (keep ml/saved_models/production/)
+ml/saved_models/archive/
+ml/saved_models/experiments/
+ml/training/
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Git metadata
+.git/

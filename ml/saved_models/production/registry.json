@@ -1,0 +1,35 @@
+{
+  "registry_version": "1.0.0",
+  "updated_at": "2026-11-26T14:24:41.806900+00:00",
+  "default_model": "pu_bagging_random_forest",
+  "models": {
+    "pu_bagging_random_forest": {
+      "version": "1.0.0",
+      "model_file": "pu_bagging_random_forest_v1.0.0.joblib",
+      "metadata_file": "pu_bagging_random_forest_v1.0.0_metadata.json",
+      "preprocessor_file": "auth_preprocessor_v1.0.0.joblib",
+      "feature_schema_file": "feature_schema_v1.0.0.json"
+    },
+    "pu_bagging_decision_tree": {
+      "version": "1.0.0",
+      "model_file": "pu_bagging_decision_tree_v1.0.0.joblib",
+      "metadata_file": "pu_bagging_decision_tree_v1.0.0_metadata.json",
+      "preprocessor_file": "auth_preprocessor_v1.0.0.joblib",
+      "feature_schema_file": "feature_schema_v1.0.0.json"
+    },
+    "isolation_forest": {
+      "version": "1.0.0",
+      "model_file": "isolation_forest_v1.0.0.joblib",
+      "metadata_file": "isolation_forest_v1.0.0_metadata.json",
+      "preprocessor_file": "auth_preprocessor_v1.0.0.joblib",
+      "feature_schema_file": "feature_schema_v1.0.0.json"
+    },
+    "frequency_baseline": {
+      "version": "1.0.0",
+      "model_file": "frequency_baseline_v1.0.0.joblib",
+      "metadata_file": "frequency_baseline_v1.0.0_metadata.json",
+      "preprocessor_file": "auth_preprocessor_v1.0.0.joblib",
+      "feature_schema_file": "feature_schema_v1.0.0.json"
+    }
+  }
+}

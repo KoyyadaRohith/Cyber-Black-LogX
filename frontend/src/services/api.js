@@ -2,8 +2,7 @@ import axios from 'axios';
 import { supabase } from './supabase';
 
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  (import.meta.env.DEV ? '/api' : 'http://localhost:5000/api');
+  import.meta.env.VITE_API_BASE_URL || '/api';
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -215,6 +214,39 @@ export const fetchDashboardRecentIncidents = async (limit = 10) => {
 };
 
 export const uploadLogFileApi = async (file, onUploadProgress) => {
+  // Check whether backend is configured for direct Supabase Storage signed upload
+  // (required in serverless environments to bypass the 4.5 MB function payload cap).
+  try {
+    const initRes = await apiClient.post('/v1/logs/upload/init', {
+      filename: file.name,
+      file_size_bytes: file.size,
+      mime_type: file.type || 'text/plain',
+    });
+    const initData = initRes?.data;
+    if (initData?.upload_mode === 'supabase_signed_url' && initData?.signed_url) {
+      await axios.put(initData.signed_url, file, {
+        headers: { 'Content-Type': file.type || 'text/plain' },
+        timeout: 120000,
+        onUploadProgress,
+      });
+      const procRes = await apiClient.post(
+        '/v1/logs/upload',
+        {
+          storage_path: initData.object_path,
+          filename: file.name,
+          mime_type: file.type || 'text/plain',
+        },
+        { timeout: 120000 }
+      );
+      return procRes.data;
+    }
+  } catch (initErr) {
+    // Propagate validation errors (400/413) directly; only fall back if init endpoint unavailable.
+    if (initErr?.response?.status >= 400 && initErr?.response?.status < 500) {
+      throw initErr;
+    }
+  }
+
   const formData = new FormData();
   formData.append('file', file);
   const response = await apiClient.post('/v1/logs/upload', formData, {

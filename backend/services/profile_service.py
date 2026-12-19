@@ -9,6 +9,7 @@ from typing import Any
 import uuid
 
 from database.repositories.supabase_repository import SupabaseRepository
+from services.storage_service import AVATARS_BUCKET, StorageService, is_supabase_storage_enabled
 
 
 class ProfileConflictError(ValueError):
@@ -84,8 +85,16 @@ class ProfileService:
         self,
         repo: SupabaseRepository | None = None,
         avatar_root: Path | None = None,
+        storage_service: StorageService | None = None,
+        use_supabase_storage: bool | None = None,
     ) -> None:
         self.repo = repo or SupabaseRepository()
+        self.storage_service = storage_service or StorageService()
+        self.use_supabase_storage = (
+            is_supabase_storage_enabled()
+            if use_supabase_storage is None
+            else bool(use_supabase_storage)
+        )
         project_root = Path(__file__).resolve().parents[2]
         configured_avatar_root = os.getenv("AVATAR_UPLOAD_ROOT", "").strip()
         if not configured_avatar_root:
@@ -361,6 +370,36 @@ class ProfileService:
         if not _is_valid_image_magic(raw_bytes, ext):
             raise ValueError("Invalid or corrupted image content.")
 
+        existing = self.repo.get_by_id_for_user("profiles", user_id, user_id, id_col="id", user_col="id")
+        old_avatar_ref = str(existing["avatar_path"]) if existing and existing.get("avatar_path") else ""
+        old_avatar_path: Path | None = None
+
+        stored_name = f"{uuid.uuid4().hex}{ext}"
+        avatar_url = f"/api/v1/profile/avatar/image?v={stored_name}"
+
+        if self.use_supabase_storage:
+            object_path = StorageService.build_user_object_path(user_id, stored_name)
+            content_type = clean_mime or ("image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg"))
+            self.storage_service.upload_bytes(AVATARS_BUCKET, object_path, raw_bytes, content_type=content_type)
+            try:
+                updated = self.repo.update_for_user(
+                    "profiles",
+                    user_id,
+                    user_id,
+                    {"profile_image": avatar_url, "avatar_path": object_path},
+                    id_col="id",
+                    user_col="id",
+                )
+                if updated is None:
+                    raise RuntimeError("Profile not found while updating avatar.")
+            except Exception:
+                self.storage_service.delete_object(AVATARS_BUCKET, object_path)
+                raise
+
+            if old_avatar_ref and old_avatar_ref != object_path and "/" in old_avatar_ref:
+                self.storage_service.delete_object(AVATARS_BUCKET, old_avatar_ref)
+            return {"profile": updated, "avatar_url": avatar_url}
+
         safe_uid = re.sub(r"[^A-Za-z0-9_-]", "_", user_id)
         user_dir = (self.avatar_root / safe_uid).resolve()
         root_resolved = self.avatar_root.resolve()
@@ -368,20 +407,16 @@ class ProfileService:
             raise ValueError("Invalid avatar storage path.")
         user_dir.mkdir(parents=True, exist_ok=True)
 
-        existing = self.repo.get_by_id_for_user("profiles", user_id, user_id, id_col="id", user_col="id")
-        old_avatar_path = None
-        if existing and existing.get("avatar_path"):
-            candidate_old = (user_dir / Path(str(existing["avatar_path"])).name).resolve()
+        if old_avatar_ref and "/" not in old_avatar_ref:
+            candidate_old = (user_dir / Path(old_avatar_ref).name).resolve()
             if user_dir in candidate_old.parents and candidate_old.exists():
                 old_avatar_path = candidate_old
 
-        stored_name = f"{uuid.uuid4().hex}{ext}"
         target = (user_dir / stored_name).resolve()
         if user_dir not in target.parents:
             raise ValueError("Path traversal detected.")
         target.write_bytes(raw_bytes)
 
-        avatar_url = f"/api/v1/profile/avatar/image?v={stored_name}"
         try:
             updated = self.repo.update_for_user(
                 "profiles",
@@ -402,29 +437,50 @@ class ProfileService:
 
         return {"profile": updated, "avatar_url": avatar_url}
 
-    def get_avatar_file(self, user_id: str) -> tuple[Path, str] | None:
+    def get_avatar_content(self, user_id: str) -> tuple[bytes | Path, str] | None:
         profile = self.repo.get_by_id_for_user("profiles", user_id, user_id, id_col="id", user_col="id")
         if not profile or not profile.get("avatar_path"):
             return None
+        avatar_ref = str(profile["avatar_path"])
+        ext = Path(avatar_ref).suffix.lower()
+        mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        if "/" in avatar_ref:
+            verified = StorageService.verify_user_object_path(user_id, avatar_ref)
+            raw = self.storage_service.download_bytes(AVATARS_BUCKET, verified)
+            if raw is None:
+                return None
+            return raw, mime
         safe_uid = re.sub(r"[^A-Za-z0-9_-]", "_", user_id)
         user_dir = (self.avatar_root / safe_uid).resolve()
-        target = (user_dir / Path(str(profile["avatar_path"])).name).resolve()
+        target = (user_dir / Path(avatar_ref).name).resolve()
         if user_dir not in target.parents or not target.exists():
             return None
-        ext = target.suffix.lower()
-        mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
         return target, mime
+
+    def get_avatar_file(self, user_id: str) -> tuple[Path, str] | None:
+        found = self.get_avatar_content(user_id)
+        if found is None or isinstance(found[0], bytes):
+            return None
+        return found[0], found[1]
 
     def remove_avatar(self, user_id: str) -> dict[str, Any] | None:
         profile = self.repo.get_by_id_for_user("profiles", user_id, user_id, id_col="id", user_col="id")
         if profile is None:
             return None
         if profile.get("avatar_path"):
-            safe_uid = re.sub(r"[^A-Za-z0-9_-]", "_", user_id)
-            user_dir = (self.avatar_root / safe_uid).resolve()
-            target = (user_dir / Path(str(profile["avatar_path"])).name).resolve()
-            if user_dir in target.parents and target.exists():
-                target.unlink(missing_ok=True)
+            avatar_ref = str(profile["avatar_path"])
+            if "/" in avatar_ref:
+                try:
+                    verified = StorageService.verify_user_object_path(user_id, avatar_ref)
+                    self.storage_service.delete_object(AVATARS_BUCKET, verified)
+                except Exception:
+                    pass
+            else:
+                safe_uid = re.sub(r"[^A-Za-z0-9_-]", "_", user_id)
+                user_dir = (self.avatar_root / safe_uid).resolve()
+                target = (user_dir / Path(avatar_ref).name).resolve()
+                if user_dir in target.parents and target.exists():
+                    target.unlink(missing_ok=True)
         updated = self.repo.update_for_user(
             "profiles",
             user_id,

@@ -393,11 +393,12 @@ def get_profile_avatar_image():
 
     user = g.current_user
     services = _get_services()
-    found = services["profile"].get_avatar_file(user["user_id"])
+    found = services["profile"].get_avatar_content(user["user_id"])
     if found is None:
         raise LookupError("Avatar image not found")
-    path, mime = found
-    return send_file(io.BytesIO(path.read_bytes()), mimetype=mime)
+    content, mime = found
+    raw_bytes = content if isinstance(content, bytes) else content.read_bytes()
+    return send_file(io.BytesIO(raw_bytes), mimetype=mime)
 
 
 @v1_bp.route("/profile/activity", methods=["GET"])
@@ -543,28 +544,58 @@ def get_analysis_job(job_id: str):
     return jsonify({"job": job}), 200
 
 
+@v1_bp.route("/logs/upload/init", methods=["POST"])
+@require_auth
+@_handle_service_errors
+def init_log_upload():
+    user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload.get("filename"):
+        raise ValueError("'filename' is required in JSON body.")
+    raw_size = payload.get("file_size_bytes")
+    file_size = int(raw_size) if raw_size is not None else None
+    services = _get_services()
+    res = services["log_analysis"].init_signed_upload(
+        user_id=user_id,
+        filename=str(payload["filename"]),
+        file_size_bytes=file_size,
+        mime_type=payload.get("mime_type"),
+    )
+    return jsonify(res), 200
+
+
 @v1_bp.route("/logs/upload", methods=["POST"])
 @require_auth
 @_handle_service_errors
 def upload_log_file():
+    from pathlib import Path as _Path
+
     user_id = g.current_user["user_id"]
     _upload_rate_limiter.check(f"upload:{user_id}")
-    if "file" not in request.files:
-        raise ValueError("No file provided in multipart field 'file'.")
-
-    uploaded_file = request.files["file"]
-    filename = uploaded_file.filename or ""
-    raw_bytes = uploaded_file.read()
-    mime_type = uploaded_file.mimetype
-
     services = _get_services()
-    result = services["log_analysis"].upload_and_process(
-        user_id=user_id,
-        filename=filename,
-        raw_bytes=raw_bytes,
-        mime_type=mime_type,
-        email=g.current_user.get("email"),
-    )
+    if "file" in request.files:
+        uploaded_file = request.files["file"]
+        filename = uploaded_file.filename or ""
+        raw_bytes = uploaded_file.read()
+        mime_type = uploaded_file.mimetype
+        result = services["log_analysis"].upload_and_process(
+            user_id=user_id,
+            filename=filename,
+            raw_bytes=raw_bytes,
+            mime_type=mime_type,
+            email=g.current_user.get("email"),
+        )
+    else:
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or not payload.get("storage_path"):
+            raise ValueError("No file provided in multipart field 'file' or JSON 'storage_path'.")
+        result = services["log_analysis"].process_from_storage(
+            user_id=user_id,
+            storage_path=str(payload["storage_path"]),
+            filename=str(payload.get("filename") or _Path(str(payload["storage_path"])).name),
+            mime_type=payload.get("mime_type"),
+            email=g.current_user.get("email"),
+        )
     job = result["job"]
     _safe_audit(
         services["audit"],
@@ -650,13 +681,17 @@ def delete_log_job(job_id: str):
 @require_auth
 @_handle_service_errors
 def download_log_job_file(job_id: str):
+    import io
+
     user_id = g.current_user["user_id"]
     services = _get_services()
-    found = services["log_analysis"].get_downloadable_file(job_id=job_id, user_id=user_id)
+    found = services["log_analysis"].get_downloadable_content(job_id=job_id, user_id=user_id)
     if found is None:
         raise LookupError(f"Uploaded file for job '{job_id}' not found")
-    target_path, original_name = found
-    return send_file(target_path, as_attachment=True, download_name=original_name)
+    content, original_name = found
+    if isinstance(content, bytes):
+        return send_file(io.BytesIO(content), as_attachment=True, download_name=original_name)
+    return send_file(content, as_attachment=True, download_name=original_name)
 
 
 @v1_bp.route("/threat-detection/summary", methods=["GET"])
