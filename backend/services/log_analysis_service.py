@@ -899,7 +899,7 @@ class LogAnalysisService:
         return serialized
 
     def delete_job(self, job_id: str, user_id: str) -> bool:
-        """Delete a log analysis job (and its stored upload file if present) for the owning user."""
+        """Delete a log analysis job, its stored file, all derived findings across modules, and empty parent Log Set."""
         job = self.repo.get_by_id_for_user("log_analysis_jobs", job_id, user_id)
         if job is None:
             return False
@@ -921,13 +921,49 @@ class LogAnalysisService:
                 except OSError:
                     pass
 
-        deleted = self.repo.delete_for_user("log_analysis_jobs", job_id, user_id)
-        if deleted and job.get("log_set_id"):
+        # Cascade-delete derived records across all modules (alerts, recommendations, incidents, TI lookups, parsed rows)
+        job_alerts = self.repo.list_for_user(
+            "detection_alerts",
+            user_id,
+            filters={"analysis_job_id": job_id},
+            limit=5000,
+            offset=0,
+        )
+        for alert in job_alerts:
+            aid = alert.get("id")
+            if not aid:
+                continue
             try:
-                LogSetService(repo=self.repo, profile_service=self.profile_service).refresh_log_set_summary(
-                    str(job["log_set_id"]),
+                self.repo.delete_for_user("incidents", str(aid), user_id, id_col="alert_id")
+            except Exception:
+                pass
+            try:
+                self.repo.delete_for_user("security_recommendations", str(aid), user_id, id_col="alert_id")
+            except Exception:
+                pass
+
+        for table in ("detection_alerts", "threat_intelligence_lookups", "parsed_log_records"):
+            try:
+                self.repo.delete_for_user(table, job_id, user_id, id_col="analysis_job_id")
+            except Exception:
+                pass
+
+        deleted = self.repo.delete_for_user("log_analysis_jobs", job_id, user_id)
+        log_set_id = job.get("log_set_id")
+        if deleted and log_set_id:
+            try:
+                remaining_jobs = self.repo.list_for_user(
+                    "log_analysis_jobs",
                     user_id,
+                    filters={"log_set_id": str(log_set_id)},
+                    limit=1,
+                    offset=0,
                 )
+                ls_svc = LogSetService(repo=self.repo, profile_service=self.profile_service)
+                if not remaining_jobs:
+                    self.repo.delete_for_user("log_sets", str(log_set_id), user_id)
+                else:
+                    ls_svc.refresh_log_set_summary(str(log_set_id), user_id)
             except Exception:
                 pass
         return bool(deleted)

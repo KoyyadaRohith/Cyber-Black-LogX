@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   Flame,
   Gauge,
   RefreshCw,
@@ -20,10 +21,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import LogSetListTable from '../components/common/LogSetListTable';
 import RiskAssessmentDetailsView from '../components/risk/RiskAssessmentDetailsView';
 import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
   fetchRiskAssessmentDistributionApi,
   fetchRiskAssessmentResultsApi,
@@ -70,6 +73,7 @@ function RiskAssessmentPage() {
 
   const { settings } = useSettings();
   const { activeLogSetId } = useLogSet();
+  const [inspectedLogSet, setInspectedLogSet] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 280);
   const [riskFilter, setRiskFilter] = useState('ALL');
@@ -79,13 +83,15 @@ function RiskAssessmentPage() {
   const [page, setPage] = useState(0);
 
   const pageSize = Number(settings?.application?.table_page_size || 25);
+  const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
+  const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
     try {
       const [sumData, distData] = await Promise.all([
-        fetchRiskAssessmentSummaryApi(activeLogSetId || null),
-        fetchRiskAssessmentDistributionApi(activeLogSetId || null),
+        fetchRiskAssessmentSummaryApi(scopedLogSetId),
+        fetchRiskAssessmentDistributionApi(scopedLogSetId),
       ]);
       setSummary(sumData);
       setDistribution(distData);
@@ -98,9 +104,13 @@ function RiskAssessmentPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [activeLogSetId]);
+  }, [scopedLogSetId]);
 
   const loadResults = useCallback(async (signal) => {
+    if (!inspectedLogSet?.id) {
+      setLoadingResults(false);
+      return;
+    }
     setLoadingResults(true);
     setErrorMessage('');
     try {
@@ -113,7 +123,7 @@ function RiskAssessmentPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
-          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+          log_set_id: inspectedLogSet.id,
         },
         { signal }
       );
@@ -130,7 +140,7 @@ function RiskAssessmentPage() {
     } finally {
       setLoadingResults(false);
     }
-  }, [debouncedSearch, riskFilter, methodFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
+  }, [debouncedSearch, riskFilter, methodFilter, sortBy, sortDir, page, pageSize, inspectedLogSet?.id]);
 
   useEffect(() => {
     loadOverview();
@@ -374,9 +384,87 @@ function RiskAssessmentPage() {
         </div>
       </div>
 
+      {!inspectedLogSet ? (
+        <LogSetListTable
+          title="Risk Assessment Log Sets"
+          columns={[
+            { key: 'name', label: 'Log Set Name', className: 'fw-semibold' },
+            {
+              key: 'total_records',
+              label: 'Total Records',
+              render: (r) => Number(r.risk_assessment?.total_records ?? r.total_records ?? 0).toLocaleString(),
+            },
+            {
+              key: 'risk_score',
+              label: 'Risk Score',
+              render: (r) => (
+                <span className="fw-semibold">
+                  {Number(r.risk_assessment?.risk_score || 0).toFixed(1)}
+                </span>
+              ),
+            },
+            {
+              key: 'risk_level',
+              label: 'Risk Level',
+              render: (r) => {
+                const lvl = r.risk_assessment?.risk_level || 'LOW';
+                return (
+                  <span className={`cbl-td-sev-badge ${getRiskBadgeClass(lvl)}`}>
+                    {lvl}
+                  </span>
+                );
+              },
+            },
+            { key: 'critical', label: 'Critical', render: (r) => Number(r.risk_assessment?.critical || 0).toLocaleString() },
+            { key: 'high', label: 'High', render: (r) => Number(r.risk_assessment?.high || 0).toLocaleString() },
+            { key: 'medium', label: 'Medium', render: (r) => Number(r.risk_assessment?.medium || 0).toLocaleString() },
+            { key: 'low', label: 'Low', render: (r) => Number(r.risk_assessment?.low || 0).toLocaleString() },
+          ]}
+          rows={logSetList.rows}
+          total={logSetList.total}
+          loading={logSetList.loading}
+          error={logSetList.error}
+          search={logSetList.search}
+          onSearchChange={logSetList.setSearch}
+          statusFilter={logSetList.statusFilter}
+          statusOptions={[
+            { value: 'ALL', label: 'All Risk Levels' },
+            { value: 'CRITICAL', label: 'Critical' },
+            { value: 'HIGH', label: 'High' },
+            { value: 'MEDIUM', label: 'Medium' },
+            { value: 'LOW', label: 'Low' },
+          ]}
+          onStatusChange={logSetList.setStatusFilter}
+          sortOrder={logSetList.sortOrder}
+          onSortChange={logSetList.setSortOrder}
+          onRefresh={logSetList.refresh}
+          page={logSetList.page}
+          pageSize={pageSize}
+          onPageChange={logSetList.setPage}
+          onViewDetails={(row) => {
+            setInspectedLogSet(row);
+            setPage(0);
+          }}
+          emptyTitle="No Log Sets found for Risk Assessment."
+          emptySubtitle="Upload security logs in Log Analysis to assess Log Set risk."
+        />
+      ) : (
       <div className="cbl-dash-card">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-          <h2 className="cbl-dash-card-title">Risk Assessment Results</h2>
+          <div className="d-flex align-items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+              onClick={() => {
+                setInspectedLogSet(null);
+                setPage(0);
+              }}
+            >
+              <ArrowLeft size={14} />
+              <span>Back to Log Sets</span>
+            </button>
+            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name} — Risk Results</h2>
+          </div>
 
           <div className="d-flex flex-wrap align-items-center gap-2">
             <div className="cbl-log-filter-search" style={{ minWidth: '210px' }}>
@@ -539,6 +627,7 @@ function RiskAssessmentPage() {
           </>
         )}
       </div>
+      )}
     </div>
   );
 }

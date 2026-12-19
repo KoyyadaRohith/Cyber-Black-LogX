@@ -149,6 +149,7 @@ function LogAnalysisPage() {
       }
       setJobs((prev) => prev.filter((item) => item.id !== job.id));
       setTotalJobs((prev) => Math.max(0, prev - 1));
+      await refreshLogSets();
     } catch (err) {
       setJobsError(
         err?.response?.data?.detail ||
@@ -313,7 +314,6 @@ function LogAnalysisPage() {
 
       if (failedCount > 0) {
         if (createdLogSetId && completedItems.length > 0) {
-          setActiveLogSetId(createdLogSetId);
           await refreshLogSets();
           await loadJobs();
         }
@@ -329,7 +329,6 @@ function LogAnalysisPage() {
         } catch {
           // Non-fatal if already finalized
         }
-        setActiveLogSetId(createdLogSetId);
         await refreshLogSets();
       }
 

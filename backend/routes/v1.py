@@ -493,6 +493,27 @@ def list_log_sets_route():
     return jsonify({"log_sets": items, "count": len(items)}), 200
 
 
+@v1_bp.route("/log-sets/overview", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def list_log_sets_overview_route():
+    user_id = g.current_user["user_id"]
+    limit, offset = _parse_pagination(default_limit=25, max_limit=100)
+    search = request.args.get("search", "")
+    status = request.args.get("status", "ALL")
+    sort = request.args.get("sort", "newest")
+    services = _get_services()
+    result = services["log_set"].list_log_sets_overview(
+        user_id=user_id,
+        search=search,
+        status=status,
+        sort=sort,
+        limit=limit,
+        offset=offset,
+    )
+    return jsonify(result), 200
+
+
 @v1_bp.route("/log-sets", methods=["POST"])
 @require_auth
 @_handle_service_errors

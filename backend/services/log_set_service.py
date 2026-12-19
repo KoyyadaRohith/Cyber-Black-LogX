@@ -88,6 +88,217 @@ class LogSetService:
             offset=offset,
         )
 
+    def list_log_sets_overview(
+        self,
+        user_id: str,
+        search: str = "",
+        status: str = "ALL",
+        sort: str = "newest",
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return one aggregated summary row per Log Set for SOC module listings."""
+        log_sets = self.repo.list_for_user(
+            "log_sets",
+            user_id,
+            order_by="created_at",
+            desc=(sort != "oldest"),
+            limit=500,
+            offset=0,
+        )
+        list_cols = getattr(self.repo, "list_columns_for_user", None)
+        if callable(list_cols):
+            alerts = list_cols(
+                "detection_alerts",
+                user_id,
+                "id,log_set_id,risk_level,detection_status,random_forest_suspicion_score",
+                limit=5000,
+                offset=0,
+            )
+            recs = list_cols(
+                "security_recommendations",
+                user_id,
+                "id,log_set_id,risk_level,recommendation_priority,workflow_status",
+                limit=5000,
+                offset=0,
+            )
+            ti_lookups = list_cols(
+                "threat_intelligence_lookups",
+                user_id,
+                "id,log_set_id,verdict,queried_at,updated_at,virustotal_result,abuseipdb_result",
+                order_by="queried_at",
+                desc=True,
+                limit=5000,
+                offset=0,
+            )
+        else:
+            alerts = self.repo.list_for_user("detection_alerts", user_id, limit=5000, offset=0)
+            recs = self.repo.list_for_user("security_recommendations", user_id, limit=5000, offset=0)
+            ti_lookups = self.repo.list_for_user(
+                "threat_intelligence_lookups",
+                user_id,
+                order_by="queried_at",
+                desc=True,
+                limit=5000,
+                offset=0,
+            )
+
+        alerts_by_set: dict[str, list[dict[str, Any]]] = {}
+        for a in alerts:
+            sid = str(a.get("log_set_id") or "")
+            if sid:
+                alerts_by_set.setdefault(sid, []).append(a)
+
+        recs_by_set: dict[str, list[dict[str, Any]]] = {}
+        for r in recs:
+            sid = str(r.get("log_set_id") or "")
+            if sid:
+                recs_by_set.setdefault(sid, []).append(r)
+
+        ti_by_set: dict[str, list[dict[str, Any]]] = {}
+        for t in ti_lookups:
+            sid = str(t.get("log_set_id") or "")
+            if sid:
+                ti_by_set.setdefault(sid, []).append(t)
+
+        q = (search or "").strip().lower()
+        status_norm = (status or "ALL").strip().upper()
+        rows: list[dict[str, Any]] = []
+
+        for ls in log_sets:
+            sid = str(ls.get("id") or "")
+            name = str(ls.get("name") or "")
+            if q and q not in name.lower() and q not in str(ls.get("source_summary") or "").lower():
+                continue
+
+            ls_alerts = alerts_by_set.get(sid, [])
+            ls_recs = recs_by_set.get(sid, [])
+            ls_ti = ti_by_set.get(sid, [])
+
+            # Threat Detection & Risk Assessment counts from actual detection_alerts
+            sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+            threat_count = 0
+            highest_risk = "LOW"
+            max_rf = 0.0
+            for a in ls_alerts:
+                lvl = str(a.get("risk_level") or "LOW").upper()
+                if lvl in sev_counts:
+                    sev_counts[lvl] += 1
+                if RISK_RANK.get(lvl, 0) > RISK_RANK.get(highest_risk, 0):
+                    highest_risk = lvl
+                if str(a.get("detection_status") or "").upper() == "SUSPICIOUS":
+                    threat_count += 1
+                try:
+                    rf = float(a.get("random_forest_suspicion_score") or 0.0)
+                    if rf > max_rf:
+                        max_rf = rf
+                except (TypeError, ValueError):
+                    pass
+
+            risk_score = float(ls.get("set_risk_score") or 0.0)
+            if risk_score == 0.0 and ls_alerts:
+                risk_score = round(min(100.0, max_rf * 100.0), 1)
+                if risk_score == 0.0 and (sev_counts["CRITICAL"] + sev_counts["HIGH"]) > 0:
+                    risk_score = 90.0 if sev_counts["CRITICAL"] > 0 else 75.0
+
+            td_status = "Threats Detected" if threat_count > 0 else ("Clean" if ls_alerts else "Pending")
+
+            # Threat Intelligence counts from actual threat_intelligence_lookups
+            malicious = 0
+            ti_suspicious = 0
+            clean = 0
+            sources_set: set[str] = set()
+            last_checked = None
+            for t in ls_ti:
+                verdict = str(t.get("verdict") or "").upper()
+                if verdict == "HIGHLY SUSPICIOUS":
+                    malicious += 1
+                elif verdict == "SUSPICIOUS":
+                    ti_suspicious += 1
+                elif verdict in ("NO KNOWN MALICIOUS INDICATORS", "LOW RISK INDICATORS"):
+                    clean += 1
+                vt = t.get("virustotal_result") or {}
+                ab = t.get("abuseipdb_result") or {}
+                if isinstance(vt, dict) and str(vt.get("status") or "").upper() in ("COMPLETED", "OK"):
+                    sources_set.add("VirusTotal")
+                if isinstance(ab, dict) and str(ab.get("status") or "").upper() in ("COMPLETED", "OK"):
+                    sources_set.add("AbuseIPDB")
+                q_at = t.get("queried_at") or t.get("updated_at")
+                if q_at and (last_checked is None or str(q_at) > str(last_checked)):
+                    last_checked = q_at
+
+            # Recommendations counts from actual security_recommendations
+            rec_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+            rec_pending = 0
+            for r in ls_recs:
+                prio = str(r.get("risk_level") or r.get("recommendation_priority") or "LOW").upper()
+                if prio in rec_counts:
+                    rec_counts[prio] += 1
+                if str(r.get("workflow_status") or "PENDING").upper() in ("PENDING", "IN_PROGRESS"):
+                    rec_pending += 1
+
+            ls_status = str(ls.get("status") or "COMPLETED").upper()
+            if status_norm not in ("ALL", ""):
+                if status_norm not in (ls_status, highest_risk, td_status.upper()):
+                    continue
+
+            rows.append(
+                {
+                    "id": sid,
+                    "name": name,
+                    "description": ls.get("description") or "",
+                    "source_summary": ls.get("source_summary") or "",
+                    "status": ls_status,
+                    "total_files": int(ls.get("total_files") or 0),
+                    "total_records": int(ls.get("total_records") or 0),
+                    "created_at": ls.get("created_at"),
+                    "updated_at": ls.get("updated_at"),
+                    "threat_detection": {
+                        "total_records": len(ls_alerts),
+                        "threat_count": threat_count,
+                        "critical": sev_counts["CRITICAL"],
+                        "high": sev_counts["HIGH"],
+                        "medium": sev_counts["MEDIUM"],
+                        "low": sev_counts["LOW"],
+                        "status": td_status,
+                    },
+                    "threat_intelligence": {
+                        "total_indicators": len(ls_ti),
+                        "malicious": malicious,
+                        "suspicious": ti_suspicious,
+                        "clean": clean,
+                        "sources": ", ".join(sorted(sources_set)) if sources_set else "—",
+                        "last_checked": last_checked,
+                    },
+                    "risk_assessment": {
+                        "total_records": len(ls_alerts),
+                        "risk_score": round(risk_score, 1),
+                        "risk_level": highest_risk if ls_alerts else str(ls.get("highest_risk_level") or "LOW").upper(),
+                        "critical": sev_counts["CRITICAL"],
+                        "high": sev_counts["HIGH"],
+                        "medium": sev_counts["MEDIUM"],
+                        "low": sev_counts["LOW"],
+                    },
+                    "recommendations": {
+                        "total_recommendations": len(ls_recs),
+                        "critical": rec_counts["CRITICAL"],
+                        "high": rec_counts["HIGH"],
+                        "medium": rec_counts["MEDIUM"],
+                        "low": rec_counts["LOW"],
+                        "pending": rec_pending,
+                    },
+                }
+            )
+
+        total = len(rows)
+        page = rows[offset : offset + limit]
+        return {
+            "log_sets": page,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
     def update_log_set(
         self,
         log_set_id: str,

@@ -152,9 +152,10 @@ class SupabaseRepository:
         limit: int = 20,
         offset: int = 0,
         user_col: str = "user_id",
+        columns: str = "*",
     ) -> list[dict[str, Any]]:
         def _build(client):
-            q = client.table(table).select("*").eq(user_col, user_id)
+            q = client.table(table).select(columns).eq(user_col, user_id)
             if filters:
                 for col, val in filters.items():
                     if val is not None:
@@ -163,6 +164,30 @@ class SupabaseRepository:
 
         resp = self._execute(_build, table, idempotent=True)
         return getattr(resp, "data", None) or []
+
+    def list_columns_for_user(
+        self,
+        table: str,
+        user_id: str,
+        columns: str,
+        filters: dict[str, Any] | None = None,
+        order_by: str = "created_at",
+        desc: bool = True,
+        limit: int = 20,
+        offset: int = 0,
+        user_col: str = "user_id",
+    ) -> list[dict[str, Any]]:
+        return self.list_for_user(
+            table,
+            user_id,
+            filters=filters,
+            order_by=order_by,
+            desc=desc,
+            limit=limit,
+            offset=offset,
+            user_col=user_col,
+            columns=columns,
+        )
 
     def update_for_user(
         self,

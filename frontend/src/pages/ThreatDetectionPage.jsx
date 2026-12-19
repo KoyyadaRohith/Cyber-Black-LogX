@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowLeft,
   CheckCircle2,
   Cpu,
   Play,
@@ -22,11 +23,13 @@ import {
 import BulkActionToolbar, {
   formatAnalystReviewLabel,
 } from '../components/common/BulkActionToolbar';
+import LogSetListTable from '../components/common/LogSetListTable';
 import ThreatDetectionDetailsView from '../components/threats/ThreatDetectionDetailsView';
 import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../hooks/useAuth';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
   fetchThreatDetectionMlAnalysisApi,
   fetchThreatDetectionResultsApi,
@@ -57,9 +60,14 @@ function ThreatDetectionPage() {
   const { user } = useAuth();
   const { settings } = useSettings();
   const { activeLogSetId } = useLogSet();
+  const [inspectedLogSet, setInspectedLogSet] = useState(null);
   const [activeTab, setActiveTab] = useState('results');
   const [selectedDetectionId, setSelectedDetectionId] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
+
+  const pageSize = Number(settings?.application?.table_page_size || 25);
+  const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
+  const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
   const [summary, setSummary] = useState(null);
   const [results, setResults] = useState([]);
@@ -83,16 +91,10 @@ function ThreatDetectionPage() {
   const [sortDir, setSortDir] = useState('desc');
   const [page, setPage] = useState(0);
 
-  const pageSize = Number(settings?.application?.table_page_size || 25);
-
-  useEffect(() => {
-    setSelectedIds([]);
-  }, [debouncedSearch, statusFilter, severityFilter, methodFilter, page]);
-
   const loadSummary = useCallback(async () => {
     setLoadingSummary(true);
     try {
-      const data = await fetchThreatDetectionSummaryApi(activeLogSetId || null);
+      const data = await fetchThreatDetectionSummaryApi(scopedLogSetId);
       setSummary(data);
     } catch (err) {
       setErrorMessage(
@@ -103,9 +105,13 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingSummary(false);
     }
-  }, [activeLogSetId]);
+  }, [scopedLogSetId]);
 
   const loadResults = useCallback(async (signal) => {
+    if (!inspectedLogSet?.id) {
+      setLoadingResults(false);
+      return;
+    }
     setLoadingResults(true);
     setErrorMessage('');
     try {
@@ -119,7 +125,7 @@ function ThreatDetectionPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
-          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+          log_set_id: inspectedLogSet.id,
         },
         { signal }
       );
@@ -136,12 +142,12 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingResults(false);
     }
-  }, [debouncedSearch, statusFilter, severityFilter, methodFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
+  }, [debouncedSearch, statusFilter, severityFilter, methodFilter, sortBy, sortDir, page, pageSize, inspectedLogSet?.id]);
 
   const loadMlAnalysis = useCallback(async () => {
     setLoadingMl(true);
     try {
-      const data = await fetchThreatDetectionMlAnalysisApi(activeLogSetId || null);
+      const data = await fetchThreatDetectionMlAnalysisApi(scopedLogSetId);
       setMlAnalysis(data);
     } catch (err) {
       setErrorMessage(
@@ -152,7 +158,7 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingMl(false);
     }
-  }, [activeLogSetId]);
+  }, [scopedLogSetId]);
 
   useEffect(() => {
     loadSummary();
@@ -357,7 +363,95 @@ function ThreatDetectionPage() {
       </div>
 
       {activeTab === 'results' ? (
+        !inspectedLogSet ? (
+          <LogSetListTable
+            title="Threat Detection Log Sets"
+            columns={[
+              { key: 'name', label: 'Log Set Name', className: 'fw-semibold' },
+              {
+                key: 'total_records',
+                label: 'Total Records',
+                render: (r) => Number(r.threat_detection?.total_records ?? r.total_records ?? 0).toLocaleString(),
+              },
+              {
+                key: 'threat_count',
+                label: 'Threat Count',
+                render: (r) => (
+                  <span className="fw-semibold text-danger">
+                    {Number(r.threat_detection?.threat_count || 0).toLocaleString()}
+                  </span>
+                ),
+              },
+              { key: 'critical', label: 'Critical', render: (r) => Number(r.threat_detection?.critical || 0).toLocaleString() },
+              { key: 'high', label: 'High', render: (r) => Number(r.threat_detection?.high || 0).toLocaleString() },
+              { key: 'medium', label: 'Medium', render: (r) => Number(r.threat_detection?.medium || 0).toLocaleString() },
+              { key: 'low', label: 'Low', render: (r) => Number(r.threat_detection?.low || 0).toLocaleString() },
+              {
+                key: 'status',
+                label: 'Status',
+                render: (r) => {
+                  const st = r.threat_detection?.status || 'Clean';
+                  return (
+                    <span
+                      className={`cbl-log-status-pill ${
+                        st === 'Threats Detected' ? 'is-failed' : 'is-completed'
+                      }`}
+                    >
+                      {st}
+                    </span>
+                  );
+                },
+              },
+            ]}
+            rows={logSetList.rows}
+            total={logSetList.total}
+            loading={logSetList.loading}
+            error={logSetList.error}
+            search={logSetList.search}
+            onSearchChange={logSetList.setSearch}
+            statusFilter={logSetList.statusFilter}
+            statusOptions={[
+              { value: 'ALL', label: 'All Statuses' },
+              { value: 'THREATS DETECTED', label: 'Threats Detected' },
+              { value: 'CLEAN', label: 'Clean' },
+            ]}
+            onStatusChange={logSetList.setStatusFilter}
+            sortOrder={logSetList.sortOrder}
+            onSortChange={logSetList.setSortOrder}
+            onRefresh={logSetList.refresh}
+            page={logSetList.page}
+            pageSize={pageSize}
+            onPageChange={logSetList.setPage}
+            onViewDetails={(row) => {
+              setInspectedLogSet(row);
+              setSelectedIds([]);
+              setPage(0);
+            }}
+            emptyTitle="No Log Sets found for Threat Detection."
+            emptySubtitle="Upload security logs in Log Analysis to create a Log Set."
+          />
+        ) : (
         <div className="cbl-dash-card">
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3 pb-2 border-bottom">
+            <div className="d-flex align-items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                onClick={() => {
+                  setInspectedLogSet(null);
+                  setSelectedIds([]);
+                  setPage(0);
+                }}
+              >
+                <ArrowLeft size={14} />
+                <span>Back to Log Sets</span>
+              </button>
+              <span className="fw-bold">{inspectedLogSet.name}</span>
+              <span className="badge bg-light text-secondary border">
+                {totalResults} event(s)
+              </span>
+            </div>
+          </div>
           <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
             <div className="cbl-log-filter-search" style={{ minWidth: '220px' }}>
               <Search size={14} className="cbl-log-filter-icon" />
@@ -656,6 +750,7 @@ function ThreatDetectionPage() {
             </>
           )}
         </div>
+        )
       ) : (
         <div className="row g-3">
           <div className="col-12 col-lg-6">

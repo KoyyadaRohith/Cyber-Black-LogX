@@ -21,7 +21,6 @@ import {
   X,
 } from 'lucide-react';
 import cyberBlackLogxLogo from '../../assets/cyber-black-logx-logo.png';
-import { useLogSet } from '../../context/LogSetContext';
 import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../hooks/useAuth';
 import { useAuthenticatedAvatarUrl } from '../../hooks/useAuthenticatedAvatarUrl';
@@ -69,7 +68,6 @@ function getInitials(name) {
 }
 
 function DashboardLayout({ children }) {
-  const { logSets, activeLogSetId, setActiveLogSetId } = useLogSet();
   const { user, profile, signOut } = useAuth();
   const { settings } = useSettings();
   const navigate = useNavigate();
@@ -261,23 +259,6 @@ function DashboardLayout({ children }) {
             </div>
 
             <div className="cbl-dash-topbar-right">
-              <div className="d-none d-md-flex align-items-center me-2">
-                <select
-                  className="form-select form-select-sm"
-                  style={{ maxWidth: '220px', fontSize: '0.82rem' }}
-                  value={activeLogSetId}
-                  onChange={(e) => setActiveLogSetId(e.target.value)}
-                  aria-label="Active Log Set"
-                  title="Scope investigation to a specific Log Set"
-                >
-                  <option value="">All Log Sets</option>
-                  {logSets.map((ls) => (
-                    <option key={ls.id} value={ls.id}>
-                      {ls.name} ({ls.total_files || 0} {ls.total_files === 1 ? 'file' : 'files'})
-                    </option>
-                  ))}
-                </select>
-              </div>
               <div className="cbl-dash-popover-anchor" ref={notificationsRef}>
                 <button
                   type="button"

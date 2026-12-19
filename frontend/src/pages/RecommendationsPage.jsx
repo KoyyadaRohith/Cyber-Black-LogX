@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Flame,
@@ -20,10 +21,13 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import BulkActionToolbar from '../components/common/BulkActionToolbar';
+import LogSetListTable from '../components/common/LogSetListTable';
 import RecommendationDetailsView from '../components/recommendations/RecommendationDetailsView';
 import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
   bulkRecommendationActionApi,
   fetchRecommendationsApi,
@@ -84,6 +88,7 @@ function RecommendationsPage() {
 
   const { settings } = useSettings();
   const { activeLogSetId } = useLogSet();
+  const [inspectedLogSet, setInspectedLogSet] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 280);
   const [priorityFilter, setPriorityFilter] = useState('ALL');
@@ -96,6 +101,8 @@ function RecommendationsPage() {
   const [bulkResult, setBulkResult] = useState(null);
 
   const pageSize = Number(settings?.application?.table_page_size || 25);
+  const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
+  const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
   useEffect(() => {
     setSelectedIds([]);
@@ -105,8 +112,8 @@ function RecommendationsPage() {
     setLoadingOverview(true);
     try {
       const [sumData, distData] = await Promise.all([
-        fetchRecommendationsSummaryApi(activeLogSetId || null),
-        fetchRecommendationsDistributionApi(activeLogSetId || null),
+        fetchRecommendationsSummaryApi(scopedLogSetId),
+        fetchRecommendationsDistributionApi(scopedLogSetId),
       ]);
       setSummary(sumData);
       setDistribution(distData?.distribution || []);
@@ -120,9 +127,13 @@ function RecommendationsPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [activeLogSetId]);
+  }, [scopedLogSetId]);
 
   const loadRecommendations = useCallback(async (signal) => {
+    if (!inspectedLogSet?.id) {
+      setLoadingList(false);
+      return;
+    }
     setLoadingList(true);
     setErrorMessage('');
     try {
@@ -135,7 +146,7 @@ function RecommendationsPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
-          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+          log_set_id: inspectedLogSet.id,
         },
         { signal }
       );
@@ -152,7 +163,7 @@ function RecommendationsPage() {
     } finally {
       setLoadingList(false);
     }
-  }, [debouncedSearch, priorityFilter, statusFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
+  }, [debouncedSearch, priorityFilter, statusFilter, sortBy, sortDir, page, pageSize, inspectedLogSet?.id]);
 
   useEffect(() => {
     loadOverview();
@@ -393,9 +404,75 @@ function RecommendationsPage() {
         )}
       </div>
 
+      {!inspectedLogSet ? (
+        <LogSetListTable
+          title="Recommendation Log Sets"
+          columns={[
+            { key: 'name', label: 'Log Set Name', className: 'fw-semibold' },
+            {
+              key: 'total_recommendations',
+              label: 'Total Recommendations',
+              render: (r) => Number(r.recommendations?.total_recommendations || 0).toLocaleString(),
+            },
+            { key: 'critical', label: 'Critical Priority', render: (r) => Number(r.recommendations?.critical || 0).toLocaleString() },
+            { key: 'high', label: 'High Priority', render: (r) => Number(r.recommendations?.high || 0).toLocaleString() },
+            { key: 'medium', label: 'Medium Priority', render: (r) => Number(r.recommendations?.medium || 0).toLocaleString() },
+            { key: 'low', label: 'Low Priority', render: (r) => Number(r.recommendations?.low || 0).toLocaleString() },
+            {
+              key: 'pending',
+              label: 'Pending',
+              render: (r) => (
+                <span className="fw-semibold text-primary">
+                  {Number(r.recommendations?.pending || 0).toLocaleString()}
+                </span>
+              ),
+            },
+          ]}
+          rows={logSetList.rows}
+          total={logSetList.total}
+          loading={logSetList.loading}
+          error={logSetList.error}
+          search={logSetList.search}
+          onSearchChange={logSetList.setSearch}
+          statusFilter={logSetList.statusFilter}
+          statusOptions={[
+            { value: 'ALL', label: 'All Statuses' },
+            { value: 'COMPLETED', label: 'Completed' },
+            { value: 'PROCESSING', label: 'Processing' },
+          ]}
+          onStatusChange={logSetList.setStatusFilter}
+          sortOrder={logSetList.sortOrder}
+          onSortChange={logSetList.setSortOrder}
+          onRefresh={logSetList.refresh}
+          page={logSetList.page}
+          pageSize={pageSize}
+          onPageChange={logSetList.setPage}
+          onViewDetails={(row) => {
+            setInspectedLogSet(row);
+            setSelectedIds([]);
+            setPage(0);
+          }}
+          emptyTitle="No Log Sets found for Recommendations."
+          emptySubtitle="Upload security logs in Log Analysis to generate recommendations for a Log Set."
+        />
+      ) : (
       <div className="cbl-dash-card">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-          <h2 className="cbl-dash-card-title">Security Recommendations</h2>
+          <div className="d-flex align-items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+              onClick={() => {
+                setInspectedLogSet(null);
+                setSelectedIds([]);
+                setPage(0);
+              }}
+            >
+              <ArrowLeft size={14} />
+              <span>Back to Log Sets</span>
+            </button>
+            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name} — Recommendations</h2>
+          </div>
 
           <div className="d-flex flex-wrap align-items-center gap-2">
             <div className="cbl-log-filter-search" style={{ minWidth: '210px' }}>
@@ -669,6 +746,7 @@ function RecommendationsPage() {
           </>
         )}
       </div>
+      )}
     </div>
   );
 }

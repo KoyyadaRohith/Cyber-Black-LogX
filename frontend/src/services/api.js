@@ -222,6 +222,11 @@ export const fetchLogSetsApi = async (params = {}, options = {}) => {
   return response.data;
 };
 
+export const fetchLogSetsOverviewApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/log-sets/overview', { params, signal: options.signal });
+  return response.data;
+};
+
 export const createLogSetApi = async (payload) => {
   const response = await apiClient.post('/v1/log-sets', payload);
   return response.data;

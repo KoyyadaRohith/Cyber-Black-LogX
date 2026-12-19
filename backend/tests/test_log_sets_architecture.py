@@ -111,25 +111,29 @@ class InMemoryRepo:
         user_id: str,
         id_col: str = "id",
         user_col: str = "user_id",
-    ) -> dict | None:
+    ) -> bool:
         rows = self.tables.get(table, [])
-        for idx, row in enumerate(rows):
+        kept = []
+        removed = []
+        for row in rows:
             if str(row.get(id_col)) == str(record_id) and str(row.get(user_col)) == str(user_id):
-                deleted = dict(rows.pop(idx))
-                # Mimic ON DELETE CASCADE for child tables when deleting log_sets or log_analysis_jobs
-                if table == "log_sets":
-                    self.tables["log_analysis_jobs"] = [
-                        j for j in self.tables["log_analysis_jobs"] if str(j.get("log_set_id")) != str(record_id)
-                    ]
-                    self.tables["parsed_log_records"] = [
-                        p for p in self.tables["parsed_log_records"] if str(p.get("log_set_id")) != str(record_id)
-                    ]
-                elif table == "log_analysis_jobs":
-                    self.tables["parsed_log_records"] = [
-                        p for p in self.tables["parsed_log_records"] if str(p.get("analysis_job_id")) != str(record_id)
-                    ]
-                return deleted
-        return None
+                removed.append(dict(row))
+            else:
+                kept.append(row)
+        self.tables[table] = kept
+        if removed:
+            if table == "log_sets":
+                self.tables["log_analysis_jobs"] = [
+                    j for j in self.tables["log_analysis_jobs"] if str(j.get("log_set_id")) != str(record_id)
+                ]
+                self.tables["parsed_log_records"] = [
+                    p for p in self.tables["parsed_log_records"] if str(p.get("log_set_id")) != str(record_id)
+                ]
+            elif table == "log_analysis_jobs":
+                self.tables["parsed_log_records"] = [
+                    p for p in self.tables["parsed_log_records"] if str(p.get("analysis_job_id")) != str(record_id)
+                ]
+        return len(removed) > 0
 
 
 def _sample_csv(ip: str, user_dom: str = "U1@DOM1") -> bytes:
@@ -286,8 +290,10 @@ def test_storage_cleanup_failure_handling_and_job_delete_refresh(tmp_path):
     r1 = log_svc.upload_and_process(user_id, "f1.csv", _sample_csv("10.0.1.1"), "text/csv", log_set_id=ls["id"])
     r2 = log_svc.upload_and_process(user_id, "f2.csv", _sample_csv("10.0.1.2"), "text/csv", log_set_id=ls["id"])
 
-    # Delete job 1 -> parent Log Set summary refreshes to total_files == 1
+    # Delete job 1 -> derived alerts/recs removed AND parent Log Set summary refreshes to total_files == 1
     assert log_svc.delete_job(r1["job"]["id"], user_id) is True
+    assert len(repo.list_for_user("detection_alerts", user_id, filters={"log_set_id": ls["id"]})) == 1
+    assert len(repo.list_for_user("security_recommendations", user_id, filters={"log_set_id": ls["id"]})) == 1
     refreshed = log_set_svc.get_log_set(ls["id"], user_id)
     assert refreshed["total_files"] == 1
     assert refreshed["total_records"] == 1
@@ -401,6 +407,7 @@ def test_flask_log_set_routes_and_query_filtering(tmp_path):
         assert detail_res.get_json()["counts"]["files"] == 2
 
         for path in (
+            "/api/v1/log-sets/overview",
             f"/api/v1/dashboard/summary?log_set_id={ls_id}",
             f"/api/v1/threat-detection/results?log_set_id={ls_id}",
             f"/api/v1/risk-assessment/results?log_set_id={ls_id}",
@@ -412,3 +419,12 @@ def test_flask_log_set_routes_and_query_filtering(tmp_path):
         ):
             resp = client.get(path, headers=headers)
             assert resp.status_code == 200, f"{path} returned {resp.status_code}"
+
+        ov = client.get("/api/v1/log-sets/overview", headers=headers).get_json()
+        assert ov["total"] == 1
+        row = ov["log_sets"][0]
+        assert row["id"] == ls_id
+        assert row["threat_detection"]["total_records"] == 2
+        assert row["risk_assessment"]["total_records"] == 2
+        assert row["recommendations"]["total_recommendations"] == 2
+        assert row["threat_intelligence"]["total_indicators"] >= 0

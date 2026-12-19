@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   Clock,
   Eye,
@@ -12,9 +13,11 @@ import {
   Shield,
   ShieldAlert,
 } from 'lucide-react';
+import LogSetListTable from '../components/common/LogSetListTable';
 import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
   fetchThreatIntelDetailsApi,
   fetchThreatIntelHistoryApi,
@@ -51,6 +54,7 @@ function ThreatIntelligencePage() {
 
   const { settings } = useSettings();
   const { activeLogSetId } = useLogSet();
+  const [inspectedLogSet, setInspectedLogSet] = useState(null);
   const [ipInput, setIpInput] = useState('');
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 280);
@@ -58,6 +62,8 @@ function ThreatIntelligencePage() {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [page, setPage] = useState(0);
   const pageSize = Number(settings?.application?.table_page_size || 25);
+  const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
+  const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [investigating, setInvestigating] = useState(false);
@@ -67,14 +73,18 @@ function ThreatIntelligencePage() {
 
   const loadSummary = useCallback(async () => {
     try {
-      const sumRes = await fetchThreatIntelSummaryApi(activeLogSetId || null);
+      const sumRes = await fetchThreatIntelSummaryApi(scopedLogSetId);
       setSummary(sumRes);
     } catch {
       // History call surfaces backend connectivity errors
     }
-  }, [activeLogSetId]);
+  }, [scopedLogSetId]);
 
   const loadHistory = useCallback(async (signal) => {
+    if (!inspectedLogSet?.id) {
+      setLoadingOverview(false);
+      return;
+    }
     setLoadingOverview(true);
     setErrorMessage('');
     try {
@@ -85,7 +95,7 @@ function ThreatIntelligencePage() {
           status: statusFilter,
           limit: pageSize,
           offset: page * pageSize,
-          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+          log_set_id: inspectedLogSet.id,
         },
         { signal }
       );
@@ -102,7 +112,7 @@ function ThreatIntelligencePage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [debouncedSearch, verdictFilter, statusFilter, page, pageSize, activeLogSetId]);
+  }, [debouncedSearch, verdictFilter, statusFilter, page, pageSize, inspectedLogSet?.id]);
 
   const loadData = useCallback(async () => {
     await Promise.all([loadSummary(), loadHistory()]);
@@ -457,9 +467,92 @@ function ThreatIntelligencePage() {
       ) : null}
 
       {/* Investigation History */}
+      {!inspectedLogSet ? (
+        <LogSetListTable
+          title="Threat Intelligence Log Sets"
+          columns={[
+            { key: 'name', label: 'Log Set Name', className: 'fw-semibold' },
+            {
+              key: 'total_indicators',
+              label: 'Total Indicators',
+              render: (r) => Number(r.threat_intelligence?.total_indicators || 0).toLocaleString(),
+            },
+            {
+              key: 'malicious',
+              label: 'Malicious',
+              render: (r) => (
+                <span className="fw-semibold text-danger">
+                  {Number(r.threat_intelligence?.malicious || 0).toLocaleString()}
+                </span>
+              ),
+            },
+            {
+              key: 'suspicious',
+              label: 'Suspicious',
+              render: (r) => Number(r.threat_intelligence?.suspicious || 0).toLocaleString(),
+            },
+            {
+              key: 'clean',
+              label: 'Clean',
+              render: (r) => Number(r.threat_intelligence?.clean || 0).toLocaleString(),
+            },
+            {
+              key: 'sources',
+              label: 'Sources',
+              render: (r) => r.threat_intelligence?.sources || '—',
+            },
+            {
+              key: 'last_checked',
+              label: 'Last Checked',
+              render: (r) =>
+                r.threat_intelligence?.last_checked
+                  ? formatDateTime(r.threat_intelligence.last_checked)
+                  : '—',
+            },
+          ]}
+          rows={logSetList.rows}
+          total={logSetList.total}
+          loading={logSetList.loading}
+          error={logSetList.error}
+          search={logSetList.search}
+          onSearchChange={logSetList.setSearch}
+          statusFilter={logSetList.statusFilter}
+          statusOptions={[
+            { value: 'ALL', label: 'All Statuses' },
+            { value: 'COMPLETED', label: 'Completed' },
+            { value: 'PROCESSING', label: 'Processing' },
+          ]}
+          onStatusChange={logSetList.setStatusFilter}
+          sortOrder={logSetList.sortOrder}
+          onSortChange={logSetList.setSortOrder}
+          onRefresh={logSetList.refresh}
+          page={logSetList.page}
+          pageSize={pageSize}
+          onPageChange={logSetList.setPage}
+          onViewDetails={(row) => {
+            setInspectedLogSet(row);
+            setPage(0);
+          }}
+          emptyTitle="No Log Sets found for Threat Intelligence."
+          emptySubtitle="Upload security logs in Log Analysis to enrich indicators for a Log Set."
+        />
+      ) : (
       <div className="cbl-dash-card">
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-          <h2 className="h6 fw-bold mb-0">Investigation History ({totalCount})</h2>
+        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 pb-2 border-bottom">
+          <div className="d-flex align-items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+              onClick={() => {
+                setInspectedLogSet(null);
+                setPage(0);
+              }}
+            >
+              <ArrowLeft size={14} />
+              <span>Back to Log Sets</span>
+            </button>
+            <h2 className="h6 fw-bold mb-0">{inspectedLogSet.name} — Indicators ({totalCount})</h2>
+          </div>
           <div className="d-flex flex-wrap gap-2">
             <input
               type="search"
@@ -591,6 +684,7 @@ function ThreatIntelligencePage() {
           </>
         )}
       </div>
+      )}
     </div>
   );
 }

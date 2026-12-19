@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { fetchLogSetsApi } from '../services/api';
 
@@ -19,24 +19,15 @@ export function LogSetProvider({ children }) {
   const [loadingLogSets, setLoadingLogSets] = useState(false);
   const [activeLogSetId, setActiveLogSetIdState] = useState(() => {
     try {
-      return window.localStorage.getItem(STORAGE_KEY) || '';
+      window.localStorage.removeItem(STORAGE_KEY);
     } catch {
-      return '';
+      // Ignore storage errors
     }
+    return '';
   });
 
   const setActiveLogSetId = useCallback((nextId) => {
-    const clean = nextId ? String(nextId) : '';
-    setActiveLogSetIdState(clean);
-    try {
-      if (clean) {
-        window.localStorage.setItem(STORAGE_KEY, clean);
-      } else {
-        window.localStorage.removeItem(STORAGE_KEY);
-      }
-    } catch {
-      // Ignore storage quota / privacy mode errors
-    }
+    setActiveLogSetIdState(nextId ? String(nextId) : '');
   }, []);
 
   const refreshLogSets = useCallback(async () => {
@@ -49,20 +40,13 @@ export function LogSetProvider({ children }) {
       const res = await fetchLogSetsApi({ limit: 50 });
       const items = Array.isArray(res?.log_sets) ? res.log_sets : [];
       setLogSets(items);
-      if (activeLogSetId && !items.some((item) => item.id === activeLogSetId)) {
-        setActiveLogSetId('');
-      }
       return items;
     } catch {
       return [];
     } finally {
       setLoadingLogSets(false);
     }
-  }, [isAuthenticated, activeLogSetId, setActiveLogSetId]);
-
-  useEffect(() => {
-    refreshLogSets();
-  }, [refreshLogSets]);
+  }, [isAuthenticated]);
 
   const activeLogSet = useMemo(
     () => logSets.find((item) => item.id === activeLogSetId) || null,
