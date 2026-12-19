@@ -72,19 +72,10 @@ class DashboardService:
             parsed = parsed_by_key.get(
                 (str(alert.get("analysis_job_id") or ""), str(alert.get("record_id") or ""))
             )
-            cats = alert.get("detection_categories") or []
             if not item.get("title"):
-                if isinstance(cats, list) and cats:
-                    item["title"] = str(cats[0])
-                elif parsed and parsed.get("event_type"):
-                    item["title"] = str(parsed["event_type"])
-                else:
-                    status = str(alert.get("detection_status") or "BASELINE").upper()
-                    item["title"] = (
-                        "Suspicious Authentication Activity"
-                        if status == "SUSPICIOUS"
-                        else "Normal Authentication Event"
-                    )
+                from backend.services.threat_detection_service import _derive_activity
+
+                item["title"] = _derive_activity(alert, parsed)
             if not item.get("source_ip") and parsed and parsed.get("source_ip"):
                 item["source_ip"] = parsed["source_ip"]
             if not item.get("destination_ip") and parsed and parsed.get("destination_ip"):

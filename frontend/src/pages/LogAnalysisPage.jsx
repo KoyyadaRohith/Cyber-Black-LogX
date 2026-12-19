@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
@@ -72,6 +72,7 @@ function validateClientFile(file) {
 
 function LogAnalysisPage() {
   const fileInputRef = useRef(null);
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [pendingLogSetId, setPendingLogSetId] = useState('');
@@ -96,8 +97,23 @@ function LogAnalysisPage() {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [sortOrder, setSortOrder] = useState('newest');
   const [page, setPage] = useState(0);
-  const [activeJobId, setActiveJobId] = useState(null);
+  const [activeJobId, setActiveJobId] = useState(() => searchParams.get('job_id') || null);
   const [deletingJobId, setDeletingJobId] = useState('');
+
+  useEffect(() => {
+    const paramJobId = searchParams.get('job_id');
+    const paramLogSetId = searchParams.get('log_set_id');
+    if (paramLogSetId && paramLogSetId !== activeLogSetId) {
+      setActiveLogSetId(paramLogSetId);
+    }
+    if (paramJobId) {
+      setActiveJobId(paramJobId);
+      const next = new URLSearchParams(searchParams);
+      next.delete('job_id');
+      next.delete('log_set_id');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, activeLogSetId, setActiveLogSetId, setSearchParams]);
 
   const pageSize = Number(settings?.application?.table_page_size || 25);
 

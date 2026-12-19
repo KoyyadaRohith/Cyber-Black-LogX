@@ -28,14 +28,75 @@ def _format_event_time(alert: dict[str, Any], parsed_rec: dict[str, Any] | None)
     return alert.get("created_at")
 
 
+_GENERIC_ACTIVITY_LABELS = {
+    "unusual authentication frequency",
+    "anomalous authentication behavior",
+    "unusual destination diversity",
+    "unusual source-to-destination activity",
+    "ntlm-related suspicious authentication",
+}
+
+
+def _humanize_token(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if "_" in cleaned or cleaned.islower() or cleaned.isupper():
+        return cleaned.replace("_", " ").title()
+    return cleaned
+
+
 def _derive_activity(alert: dict[str, Any], parsed_rec: dict[str, Any] | None) -> str:
+    parsed = parsed_rec or {}
+    action = _humanize_token(str(parsed.get("action") or ""))
+    rec_status = _humanize_token(str(parsed.get("status") or ""))
+    event_type = _humanize_token(str(parsed.get("event_type") or ""))
+    protocol = str(parsed.get("protocol") or "").strip()
+    username = str(parsed.get("username") or alert.get("username") or "").strip()
+    src_ip = str(parsed.get("source_ip") or alert.get("source_ip") or "").strip()
+    dst = str(
+        parsed.get("destination_ip")
+        or parsed.get("destination_computer")
+        or alert.get("destination_ip")
+        or ""
+    ).strip()
+    port = parsed.get("destination_port")
+
+    base = action or event_type
+    if base and rec_status and rec_status.lower() not in base.lower():
+        base = f"{base} ({rec_status})"
+
+    if base:
+        parts = [base]
+        if protocol and protocol.lower() not in base.lower():
+            parts.append(f"[{protocol}]")
+        if username:
+            parts.append(f"for {username}")
+        if src_ip and dst:
+            target = f"{dst}:{port}" if port else dst
+            parts.append(f"from {src_ip} to {target}")
+        elif src_ip:
+            parts.append(f"from {src_ip}")
+        elif dst:
+            target = f"{dst}:{port}" if port else dst
+            parts.append(f"to {target}")
+        return " ".join(parts)
+
+    evidence = alert.get("evidence") or []
+    if isinstance(evidence, list):
+        for ev in evidence:
+            ev_str = str(ev or "").strip()
+            if ev_str and ev_str.lower() not in _GENERIC_ACTIVITY_LABELS:
+                return ev_str[:110]
+
     patterns = alert.get("detection_categories") or []
     if isinstance(patterns, list) and patterns:
-        return str(patterns[0])
-    if parsed_rec and parsed_rec.get("event_type"):
-        return str(parsed_rec["event_type"])
-    status = str(alert.get("detection_status") or "BASELINE").upper()
-    return "Suspicious Authentication Activity" if status == "SUSPICIOUS" else "Normal Authentication Event"
+        first_pat = str(patterns[0] or "").strip()
+        if first_pat and first_pat.lower() not in _GENERIC_ACTIVITY_LABELS:
+            return first_pat
+
+    det_status = str(alert.get("detection_status") or "BASELINE").upper()
+    return "Suspicious Security Activity" if det_status == "SUSPICIOUS" else "Normal Security Event"
 
 
 def _derive_detection_method(alert: dict[str, Any]) -> str:

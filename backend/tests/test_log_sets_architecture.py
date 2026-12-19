@@ -428,3 +428,77 @@ def test_flask_log_set_routes_and_query_filtering(tmp_path):
         assert row["risk_assessment"]["total_records"] == 2
         assert row["recommendations"]["total_recommendations"] == 2
         assert row["threat_intelligence"]["total_indicators"] >= 0
+
+
+def test_derive_activity_event_specific_descriptions():
+    from backend.services.threat_detection_service import _derive_activity
+
+    alert = {
+        "detection_status": "SUSPICIOUS",
+        "detection_categories": ["Unusual authentication frequency"],
+        "evidence": ["Unusual authentication frequency"],
+    }
+    parsed = {
+        "action": "failed_login",
+        "status": "FAILED",
+        "protocol": "SSH",
+        "username": "root",
+        "source_ip": "185.220.101.4",
+        "destination_ip": "10.0.0.15",
+        "destination_port": 22,
+    }
+    desc = _derive_activity(alert, parsed)
+    assert "Unusual authentication frequency" not in desc
+    assert "Failed Login" in desc
+    assert "[SSH]" in desc
+    assert "root" in desc
+    assert "185.220.101.4" in desc
+    assert "10.0.0.15:22" in desc
+
+    # Fallback when parsed record is absent still avoids generic repetitive phrase
+    fallback = _derive_activity(alert, None)
+    assert fallback == "Suspicious Security Activity"
+
+
+def test_complete_job_deletion_cascades_all_modules(tmp_path):
+    repo = InMemoryRepo()
+    profile_svc = ProfileService(repo=repo)
+    log_set_svc = LogSetService(repo=repo, profile_service=profile_svc, upload_root=tmp_path)
+    log_svc = LogAnalysisService(repo=repo, upload_root=tmp_path, profile_service=profile_svc)
+
+    user_id = str(uuid.uuid4())
+    ls_target = log_set_svc.create_log_set(user_id, "Target Set")
+    ls_other = log_set_svc.create_log_set(user_id, "Other Set")
+
+    res_target = log_svc.upload_and_process(user_id, "target.csv", _sample_csv("198.51.100.10"), "text/csv", log_set_id=ls_target["id"])
+    res_other = log_svc.upload_and_process(user_id, "other.csv", _sample_csv("198.51.100.20"), "text/csv", log_set_id=ls_other["id"])
+
+    target_job_id = res_target["job"]["id"]
+    target_alerts = repo.list_for_user("detection_alerts", user_id, filters={"analysis_job_id": target_job_id})
+    assert len(target_alerts) == 1
+    target_alert_id = target_alerts[0]["id"]
+
+    # Seed feedback, incident, investigation note, activity history, TI lookup, and report for target job/log_set
+    repo.insert_one("analyst_feedback", {"user_id": user_id, "alert_id": target_alert_id, "decision": "CONFIRMED"})
+    inc = repo.insert_one("incidents", {"user_id": user_id, "alert_id": target_alert_id, "log_set_id": ls_target["id"], "title": "Inc 1"})
+    repo.insert_one("incident_investigation_notes", {"user_id": user_id, "incident_id": inc["id"], "note": "Investigating"})
+    repo.insert_one("incident_activity_history", {"user_id": user_id, "incident_id": inc["id"], "action": "CREATED"})
+    repo.insert_one("threat_intelligence_lookups", {"user_id": user_id, "analysis_job_id": target_job_id, "log_set_id": ls_target["id"], "indicator": "198.51.100.10"})
+    repo.insert_one("security_reports", {"user_id": user_id, "log_set_id": ls_target["id"], "title": "Target Report"})
+    repo.insert_one("security_reports", {"user_id": user_id, "log_set_id": ls_other["id"], "title": "Other Report"})
+
+    assert log_svc.delete_job(target_job_id, user_id) is True
+
+    # Target job and all exclusively associated module records are deleted
+    assert repo.get_by_id_for_user("log_analysis_jobs", target_job_id, user_id) is None
+    assert repo.get_by_id_for_user("log_sets", ls_target["id"], user_id) is None
+    assert repo.list_for_user("analyst_feedback", user_id, filters={"alert_id": target_alert_id}) == []
+    assert repo.list_for_user("incidents", user_id, filters={"alert_id": target_alert_id}) == []
+    assert repo.list_for_user("incident_investigation_notes", user_id, filters={"incident_id": inc["id"]}) == []
+    assert repo.list_for_user("incident_activity_history", user_id, filters={"incident_id": inc["id"]}) == []
+    assert repo.list_for_user("threat_intelligence_lookups", user_id, filters={"log_set_id": ls_target["id"]}) == []
+    assert repo.list_for_user("security_reports", user_id, filters={"log_set_id": ls_target["id"]}) == []
+
+    # Other Log Set, job, and report remain intact
+    assert repo.get_by_id_for_user("log_analysis_jobs", res_other["job"]["id"], user_id) is not None
+    assert len(repo.list_for_user("security_reports", user_id, filters={"log_set_id": ls_other["id"]})) == 1

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
@@ -72,6 +73,7 @@ function getStatusBadgeClass(status) {
 }
 
 function RecommendationsPage() {
+  const navigate = useNavigate();
   const [selectedRecId, setSelectedRecId] = useState(null);
 
   const [summary, setSummary] = useState(null);
@@ -703,7 +705,13 @@ function RecommendationsPage() {
                           className="btn btn-sm btn-link p-0 text-decoration-none fw-semibold text-nowrap"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedRecId(rowId);
+                            const targetJobId = item.analysis_job_id;
+                            const targetLogSetId = item.log_set_id || inspectedLogSet?.id || activeLogSetId;
+                            const params = new URLSearchParams();
+                            if (targetJobId) params.set('job_id', targetJobId);
+                            if (targetLogSetId) params.set('log_set_id', targetLogSetId);
+                            const qs = params.toString();
+                            navigate(qs ? `/log-analysis?${qs}` : '/log-analysis');
                           }}
                         >
                           Take Action →

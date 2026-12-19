@@ -101,6 +101,8 @@ class RecommendationService:
             "id": rec.get("id"),
             "recommendation_id": rec.get("external_recommendation_id") or rec.get("id"),
             "alert_id": rec.get("alert_id"),
+            "analysis_job_id": rec.get("analysis_job_id") or (alert or {}).get("analysis_job_id"),
+            "log_set_id": rec.get("log_set_id") or (alert or {}).get("log_set_id") or (job or {}).get("log_set_id"),
             "external_alert_id": (alert or {}).get("external_alert_id"),
             "title": rec.get("recommendation_title") or "Security Recommendation",
             "description": rec.get("reason") or "",

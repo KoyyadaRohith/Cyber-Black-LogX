@@ -921,7 +921,7 @@ class LogAnalysisService:
                 except OSError:
                     pass
 
-        # Cascade-delete derived records across all modules (alerts, recommendations, incidents, TI lookups, parsed rows)
+        # Cascade-delete derived records across all modules (alerts, feedback, recommendations, incidents + notes/history, TI lookups, parsed rows)
         job_alerts = self.repo.list_for_user(
             "detection_alerts",
             user_id,
@@ -933,6 +933,29 @@ class LogAnalysisService:
             aid = alert.get("id")
             if not aid:
                 continue
+            try:
+                self.repo.delete_for_user("analyst_feedback", str(aid), user_id, id_col="alert_id")
+            except Exception:
+                pass
+            try:
+                alert_incidents = self.repo.list_for_user(
+                    "incidents",
+                    user_id,
+                    filters={"alert_id": str(aid)},
+                    limit=500,
+                    offset=0,
+                )
+                for inc in alert_incidents:
+                    inc_id = inc.get("id")
+                    if not inc_id:
+                        continue
+                    for child_table in ("incident_investigation_notes", "incident_activity_history"):
+                        try:
+                            self.repo.delete_for_user(child_table, str(inc_id), user_id, id_col="incident_id")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
             try:
                 self.repo.delete_for_user("incidents", str(aid), user_id, id_col="alert_id")
             except Exception:
@@ -961,6 +984,15 @@ class LogAnalysisService:
                 )
                 ls_svc = LogSetService(repo=self.repo, profile_service=self.profile_service)
                 if not remaining_jobs:
+                    for ls_table in (
+                        "security_reports",
+                        "security_recommendations",
+                        "threat_intelligence_lookups",
+                    ):
+                        try:
+                            self.repo.delete_for_user(ls_table, str(log_set_id), user_id, id_col="log_set_id")
+                        except Exception:
+                            pass
                     self.repo.delete_for_user("log_sets", str(log_set_id), user_id)
                 else:
                     ls_svc.refresh_log_set_summary(str(log_set_id), user_id)

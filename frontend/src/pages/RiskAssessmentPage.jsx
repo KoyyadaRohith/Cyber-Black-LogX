@@ -503,21 +503,6 @@ function RiskAssessmentPage() {
             <select
               className="form-select form-select-sm"
               style={{ width: 'auto' }}
-              value={methodFilter}
-              onChange={(e) => {
-                setMethodFilter(e.target.value);
-                setPage(0);
-              }}
-              aria-label="Filter by detection method"
-            >
-              <option value="ALL">All Methods</option>
-              <option value="ML_RULES">ML + Rules</option>
-              <option value="ML_ONLY">ML Only</option>
-            </select>
-
-            <select
-              className="form-select form-select-sm"
-              style={{ width: 'auto' }}
               value={`${sortBy}:${sortDir}`}
               onChange={(e) => {
                 const [sb, sd] = e.target.value.split(':');
@@ -554,7 +539,6 @@ function RiskAssessmentPage() {
                     <th>Source IP</th>
                     <th>Risk Score</th>
                     <th>Risk Level</th>
-                    <th>Detection Method</th>
                     <th>Assessed At</th>
                     <th>Action</th>
                   </tr>
@@ -578,7 +562,6 @@ function RiskAssessmentPage() {
                           {item.risk_label}
                         </span>
                       </td>
-                      <td className="small text-secondary">{item.detection_method}</td>
                       <td className="text-nowrap">{formatAssessedAt(item.assessed_at)}</td>
                       <td>
                         <button

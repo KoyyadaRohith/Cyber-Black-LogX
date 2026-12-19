@@ -504,21 +504,6 @@ function ThreatDetectionPage() {
               <select
                 className="form-select form-select-sm"
                 style={{ width: 'auto' }}
-                value={methodFilter}
-                onChange={(e) => {
-                  setMethodFilter(e.target.value);
-                  setPage(0);
-                }}
-                aria-label="Filter by detection method"
-              >
-                <option value="ALL">All Methods</option>
-                <option value="ML_RULES">ML + Rules</option>
-                <option value="ML_ONLY">ML Only</option>
-              </select>
-
-              <select
-                className="form-select form-select-sm"
-                style={{ width: 'auto' }}
                 value={`${sortBy}:${sortDir}`}
                 onChange={(e) => {
                   const [sb, sd] = e.target.value.split(':');
@@ -635,7 +620,6 @@ function ThreatDetectionPage() {
                       <th>Source IP</th>
                       <th>Dest IP</th>
                       <th>Activity</th>
-                      <th>Method</th>
                       <th>Score</th>
                       <th>Severity</th>
                       <th>Status</th>
@@ -677,7 +661,6 @@ function ThreatDetectionPage() {
                           <td className="text-nowrap fw-medium">{item.source_ip || '—'}</td>
                           <td className="text-nowrap">{item.destination_ip || '—'}</td>
                           <td>{item.activity}</td>
-                          <td className="small text-secondary">{item.detection_method}</td>
                           <td className="fw-semibold">{item.confidence_pct}%</td>
                           <td>
                             <span
