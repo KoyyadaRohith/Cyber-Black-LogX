@@ -137,11 +137,12 @@ class ReportService:
             return str(prof.get("full_name") or prof.get("email") or "SOC Analyst")
         return "SOC Analyst"
 
-    def get_report_summary(self, user_id: str) -> dict[str, Any]:
-        reports = self.repo.list_for_user("security_reports", user_id, limit=500, offset=0)
-        threat_sum = self.threats.get_summary(user_id)
-        inc_sum = self.incidents.get_summary(user_id)
-        rec_sum = self.recs.get_summary(user_id)
+    def get_report_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        reports = self.repo.list_for_user("security_reports", user_id, filters=flt, limit=500, offset=0)
+        threat_sum = self.threats.get_summary(user_id, log_set_id=log_set_id)
+        inc_sum = self.incidents.get_summary(user_id, log_set_id=log_set_id)
+        rec_sum = self.recs.get_summary(user_id, log_set_id=log_set_id)
 
         active_incidents = int(inc_sum.get("open_incidents", 0)) + int(
             inc_sum.get("in_progress_incidents", 0)
@@ -159,15 +160,17 @@ class ReportService:
         report_type: str,
         start_dt: datetime,
         end_dt: datetime,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
         """Assemble real report metrics, charts, tabular findings, and limitations."""
         if report_type == "SECURITY_OVERVIEW":
             # Fetch each table once instead of invoking 4 module list_* methods (13 queries -> 5).
-            all_jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-            all_alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-            all_recs = self.repo.list_for_user("security_recommendations", user_id, limit=1000, offset=0)
-            all_incs = self.repo.list_for_user("incidents", user_id, limit=1000, offset=0)
-            all_parsed = self.repo.list_for_user("parsed_log_records", user_id, limit=1000, offset=0)
+            flt = {"log_set_id": log_set_id} if log_set_id else None
+            all_jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
+            all_alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+            all_recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
+            all_incs = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
+            all_parsed = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
 
             jobs_by_id = {str(j["id"]): j for j in all_jobs if j.get("id")}
             alerts_by_id = {str(a["id"]): a for a in all_alerts if a.get("id")}
@@ -289,7 +292,7 @@ class ReportService:
         if report_type == "LOG_ANALYSIS":
             jobs = [
                 j
-                for j in self.logs.list_jobs(user_id, limit=500, offset=0).get("jobs", [])
+                for j in self.logs.list_jobs(user_id, limit=500, offset=0, log_set_id=log_set_id).get("jobs", [])
                 if _in_range(j.get("created_at"), start_dt, end_dt)
             ]
             total_parsed = sum(int(j.get("records_processed") or 0) for j in jobs)
@@ -328,7 +331,7 @@ class ReportService:
         if report_type == "THREAT_DETECTION":
             threats = [
                 t
-                for t in self.threats.list_results(user_id, limit=1000, offset=0).get("results", [])
+                for t in self.threats.list_results(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("results", [])
                 if _in_range(t.get("created_at") or t.get("detected_at") or t.get("timestamp"), start_dt, end_dt)
             ]
             suspicious = sum(1 for t in threats if t.get("detection_status") == "SUSPICIOUS")
@@ -378,7 +381,7 @@ class ReportService:
         if report_type == "RISK_ASSESSMENT":
             risks = [
                 r
-                for r in self.risks.list_results(user_id, limit=1000, offset=0).get("results", [])
+                for r in self.risks.list_results(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("results", [])
                 if _in_range(r.get("assessed_at"), start_dt, end_dt)
             ]
             counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
@@ -424,7 +427,7 @@ class ReportService:
         if report_type == "RECOMMENDATIONS":
             recs = [
                 r
-                for r in self.recs.list_recommendations(user_id, limit=1000, offset=0).get("recommendations", [])
+                for r in self.recs.list_recommendations(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("recommendations", [])
                 if _in_range(r.get("created_at"), start_dt, end_dt)
             ]
             prio_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
@@ -475,7 +478,7 @@ class ReportService:
         # INCIDENT_MANAGEMENT
         incs = [
             i
-            for i in self.incidents.list_incidents(user_id, limit=1000, offset=0).get("incidents", [])
+            for i in self.incidents.list_incidents(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("incidents", [])
             if _in_range(i.get("created_at"), start_dt, end_dt)
         ]
         st_counts = {"OPEN": 0, "INVESTIGATING": 0, "RESOLVED": 0, "CLOSED": 0}
@@ -539,33 +542,35 @@ class ReportService:
             raise ValueError(f"export_format must be one of {VALID_EXPORT_FORMATS}.")
 
         start_dt, end_dt, preset = _resolve_date_range(filters)
-        content = self._build_report_content(user_id, rt_norm, start_dt, end_dt)
+        log_set_id = filters.get("log_set_id") or None
+        content = self._build_report_content(user_id, rt_norm, start_dt, end_dt, log_set_id=log_set_id)
 
         ext_id = f"RPT-{uuid.uuid4().hex[:8].upper()}"
         custom_name = (filters.get("report_name") or "").strip()
         report_name = custom_name or f"{VALID_REPORT_TYPES[rt_norm]} ({start_dt.strftime('%Y-%m-%d')} to {end_dt.strftime('%Y-%m-%d')})"
         actor = self._actor_name(user_id)
 
-        inserted = self.repo.insert_one(
-            "security_reports",
-            {
-                "user_id": user_id,
-                "external_report_id": ext_id,
-                "report_name": report_name,
-                "report_type": rt_norm,
-                "reporting_period_start": start_dt.isoformat(),
-                "reporting_period_end": end_dt.isoformat(),
-                "date_range_preset": preset,
-                "export_format": export_fmt,
-                "report_status": "GENERATED",
-                "generated_by": actor,
-                "report_metadata": {
-                    "type_label": VALID_REPORT_TYPES[rt_norm],
-                    "record_count": len(content.get("findings_rows", [])),
-                },
-                "report_content": content,
+        report_payload: dict[str, Any] = {
+            "user_id": user_id,
+            "external_report_id": ext_id,
+            "report_name": report_name,
+            "report_type": rt_norm,
+            "reporting_period_start": start_dt.isoformat(),
+            "reporting_period_end": end_dt.isoformat(),
+            "date_range_preset": preset,
+            "export_format": export_fmt,
+            "report_status": "GENERATED",
+            "generated_by": actor,
+            "report_metadata": {
+                "type_label": VALID_REPORT_TYPES[rt_norm],
+                "record_count": len(content.get("findings_rows", [])),
+                **({"log_set_id": str(log_set_id)} if log_set_id else {}),
             },
-        )
+            "report_content": content,
+        }
+        if log_set_id:
+            report_payload["log_set_id"] = str(log_set_id)
+        inserted = self.repo.insert_one("security_reports", report_payload)
         return {"report": self._serialize_report(inserted)}
 
     def _serialize_report(self, row: dict[str, Any]) -> dict[str, Any]:

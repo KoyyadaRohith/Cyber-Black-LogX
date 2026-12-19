@@ -182,38 +182,73 @@ export const updateProfileApi = async (payload) => {
   return response.data;
 };
 
-export const fetchDashboardSummary = async () => {
-  const response = await apiClient.get('/v1/dashboard/summary');
+export const fetchDashboardSummary = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/dashboard/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchDashboardTimeline = async (range = '24h') => {
+export const fetchDashboardTimeline = async (range = '24h', logSetId = null) => {
   const response = await apiClient.get('/v1/dashboard/activity-timeline', {
-    params: { range },
+    params: logSetId ? { range, log_set_id: logSetId } : { range },
   });
   return response.data;
 };
 
-export const fetchDashboardRiskDistribution = async () => {
-  const response = await apiClient.get('/v1/dashboard/risk-distribution');
+export const fetchDashboardRiskDistribution = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/dashboard/risk-distribution', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchDashboardRecentAlerts = async (limit = 10) => {
+export const fetchDashboardRecentAlerts = async (limit = 10, logSetId = null) => {
   const response = await apiClient.get('/v1/dashboard/recent-alerts', {
-    params: { limit },
+    params: logSetId ? { limit, log_set_id: logSetId } : { limit },
   });
   return response.data;
 };
 
-export const fetchDashboardRecentIncidents = async (limit = 10) => {
+export const fetchDashboardRecentIncidents = async (limit = 10, logSetId = null) => {
   const response = await apiClient.get('/v1/dashboard/recent-incidents', {
-    params: { limit },
+    params: logSetId ? { limit, log_set_id: logSetId } : { limit },
   });
   return response.data;
 };
 
-export const uploadLogFileApi = async (file, onUploadProgress) => {
+export const fetchLogSetsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/log-sets', { params, signal: options.signal });
+  return response.data;
+};
+
+export const createLogSetApi = async (payload) => {
+  const response = await apiClient.post('/v1/log-sets', payload);
+  return response.data;
+};
+
+export const fetchLogSetDetailsApi = async (logSetId) => {
+  const response = await apiClient.get(`/v1/log-sets/${logSetId}`);
+  return response.data;
+};
+
+export const updateLogSetApi = async (logSetId, payload) => {
+  const response = await apiClient.patch(`/v1/log-sets/${logSetId}`, payload);
+  return response.data;
+};
+
+export const deleteLogSetApi = async (logSetId) => {
+  const response = await apiClient.delete(`/v1/log-sets/${logSetId}`);
+  return response.data;
+};
+
+export const finalizeLogSetApi = async (logSetId) => {
+  const response = await apiClient.post(`/v1/log-sets/${logSetId}/finalize`, {});
+  return response.data;
+};
+
+export const uploadLogFileApi = async (file, onUploadProgress, options = {}) => {
+  const { logSetId = null, logSetName = null } = options || {};
   // Check whether backend is configured for direct Supabase Storage signed upload
   // (required in serverless environments to bypass the 4.5 MB function payload cap).
   try {
@@ -235,6 +270,8 @@ export const uploadLogFileApi = async (file, onUploadProgress) => {
           storage_path: initData.object_path,
           filename: file.name,
           mime_type: file.type || 'text/plain',
+          ...(logSetId ? { log_set_id: logSetId } : {}),
+          ...(logSetName ? { log_set_name: logSetName } : {}),
         },
         { timeout: 120000 }
       );
@@ -249,6 +286,8 @@ export const uploadLogFileApi = async (file, onUploadProgress) => {
 
   const formData = new FormData();
   formData.append('file', file);
+  if (logSetId) formData.append('log_set_id', logSetId);
+  if (logSetName) formData.append('log_set_name', logSetName);
   const response = await apiClient.post('/v1/logs/upload', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 60000,
@@ -284,8 +323,10 @@ export const deleteLogJobApi = async (jobId) => {
   return response.data;
 };
 
-export const fetchThreatDetectionSummaryApi = async () => {
-  const response = await apiClient.get('/v1/threat-detection/summary');
+export const fetchThreatDetectionSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/threat-detection/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
@@ -304,18 +345,24 @@ export const runThreatDetectionApi = async () => {
   return response.data;
 };
 
-export const fetchThreatDetectionMlAnalysisApi = async () => {
-  const response = await apiClient.get('/v1/threat-detection/analysis');
+export const fetchThreatDetectionMlAnalysisApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/threat-detection/analysis', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchRiskAssessmentSummaryApi = async () => {
-  const response = await apiClient.get('/v1/risk-assessment/summary');
+export const fetchRiskAssessmentSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/risk-assessment/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchRiskAssessmentDistributionApi = async () => {
-  const response = await apiClient.get('/v1/risk-assessment/distribution');
+export const fetchRiskAssessmentDistributionApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/risk-assessment/distribution', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
@@ -329,13 +376,17 @@ export const fetchRiskAssessmentDetailsApi = async (assessmentId) => {
   return response.data;
 };
 
-export const fetchRecommendationsSummaryApi = async () => {
-  const response = await apiClient.get('/v1/recommendations/summary');
+export const fetchRecommendationsSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/recommendations/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchRecommendationsDistributionApi = async () => {
-  const response = await apiClient.get('/v1/recommendations/distribution');
+export const fetchRecommendationsDistributionApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/recommendations/distribution', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
@@ -374,13 +425,17 @@ export const updateRecommendationStatusApi = async (
   return response.data;
 };
 
-export const fetchIncidentsSummaryApi = async () => {
-  const response = await apiClient.get('/v1/incidents/summary');
+export const fetchIncidentsSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/incidents/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
-export const fetchIncidentsDistributionApi = async () => {
-  const response = await apiClient.get('/v1/incidents/distribution');
+export const fetchIncidentsDistributionApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/incidents/distribution', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
@@ -426,8 +481,10 @@ export const assignIncidentApi = async (incidentId, assignedTo) => {
   return response.data;
 };
 
-export const fetchReportsSummaryApi = async () => {
-  const response = await apiClient.get('/v1/reports/summary');
+export const fetchReportsSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/reports/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 
@@ -541,8 +598,10 @@ export const resetSettingsApi = async (section = null) => {
   return response.data;
 };
 
-export const fetchThreatIntelSummaryApi = async () => {
-  const response = await apiClient.get('/v1/threat-intelligence/summary');
+export const fetchThreatIntelSummaryApi = async (logSetId = null) => {
+  const response = await apiClient.get('/v1/threat-intelligence/summary', {
+    params: logSetId ? { log_set_id: logSetId } : {},
+  });
   return response.data;
 };
 

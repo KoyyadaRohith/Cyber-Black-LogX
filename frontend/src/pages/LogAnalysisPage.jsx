@@ -12,12 +12,15 @@ import {
   X,
 } from 'lucide-react';
 import LogJobDetailsView from '../components/logs/LogJobDetailsView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
+  createLogSetApi,
   deleteLogJobApi,
   fetchLogJobsApi,
   fetchSampleLogsApi,
+  finalizeLogSetApi,
   uploadLogFileApi,
 } from '../services/api';
 
@@ -70,14 +73,19 @@ function validateClientFile(file) {
 function LogAnalysisPage() {
   const fileInputRef = useRef(null);
 
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFiles, setSelectedFiles] = useState([]);
+  const [pendingLogSetId, setPendingLogSetId] = useState('');
+  const [logSetName, setLogSetName] = useState('');
+  const [logSetDescription, setLogSetDescription] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState('');
   const [loadingSample, setLoadingSample] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [uploadResult, setUploadResult] = useState(null);
 
+  const { logSets, activeLogSetId, setActiveLogSetId, refreshLogSets } = useLogSet();
   const { settings } = useSettings();
   const [jobs, setJobs] = useState([]);
   const [totalJobs, setTotalJobs] = useState(0);
@@ -104,6 +112,7 @@ function LogAnalysisPage() {
           sort: sortOrder,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -120,7 +129,7 @@ function LogAnalysisPage() {
     } finally {
       setLoadingJobs(false);
     }
-  }, [debouncedSearch, statusFilter, sortOrder, page, pageSize]);
+  }, [debouncedSearch, statusFilter, sortOrder, page, pageSize, activeLogSetId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -151,22 +160,43 @@ function LogAnalysisPage() {
     }
   };
 
-  const handleSelectFile = (file) => {
+  const handleSelectFiles = (fileList) => {
     setUploadResult(null);
-    const errMsg = validateClientFile(file);
-    if (errMsg) {
-      setValidationError(errMsg);
-      setSelectedFile(null);
-      return;
+    const incoming = Array.from(fileList || []);
+    if (!incoming.length) return;
+    const valid = [];
+    for (const file of incoming) {
+      const errMsg = validateClientFile(file);
+      if (errMsg) {
+        setValidationError(`${file.name}: ${errMsg}`);
+        return;
+      }
+      valid.push(file);
     }
     setValidationError('');
-    setSelectedFile(file);
+    setSelectedFiles((prev) => {
+      const seen = new Set(prev.map((item) => item.id));
+      const merged = [...prev];
+      for (const f of valid) {
+        const key = `${f.name}:${f.size}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push({
+            id: key,
+            file: f,
+            status: 'pending',
+            error: '',
+            result: null,
+          });
+        }
+      }
+      return merged;
+    });
   };
 
   const handleFileInputChange = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      handleSelectFile(file);
+    if (e.target.files?.length) {
+      handleSelectFiles(e.target.files);
     }
     e.target.value = '';
   };
@@ -176,34 +206,148 @@ function LogAnalysisPage() {
     e.stopPropagation();
     setDragActive(false);
     if (uploading) return;
-    const file = e.dataTransfer?.files?.[0];
-    if (file) {
-      handleSelectFile(file);
+    if (e.dataTransfer?.files?.length) {
+      handleSelectFiles(e.dataTransfer.files);
     }
   };
 
   const handleUploadSubmit = async () => {
-    if (!selectedFile || uploading) return;
-    const errMsg = validateClientFile(selectedFile);
-    if (errMsg) {
-      setValidationError(errMsg);
-      return;
+    const actionable = selectedFiles.filter((item) => item.status !== 'completed');
+    if (!actionable.length || uploading) return;
+    for (const item of actionable) {
+      const errMsg = validateClientFile(item.file);
+      if (errMsg) {
+        setValidationError(`${item.file.name}: ${errMsg}`);
+        return;
+      }
     }
 
     setUploading(true);
     setUploadProgress(0);
+    setUploadStatusText(pendingLogSetId ? 'Resuming Log Set upload...' : 'Creating Log Set...');
     setValidationError('');
     setUploadResult(null);
 
     try {
-      const data = await uploadLogFileApi(selectedFile, (evt) => {
-        if (evt.total) {
-          setUploadProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+      let createdLogSetId = pendingLogSetId || null;
+      const defaultSetName =
+        selectedFiles.length === 1
+          ? selectedFiles[0].file.name
+          : `Log Set (${selectedFiles.length} files)`;
+      if (!createdLogSetId) {
+        try {
+          const setRes = await createLogSetApi({
+            name: logSetName.trim() || defaultSetName,
+            description: logSetDescription.trim(),
+            status: 'PROCESSING',
+          });
+          createdLogSetId = setRes?.log_set?.id || null;
+          if (createdLogSetId) setPendingLogSetId(createdLogSetId);
+        } catch {
+          // Backward-compatible fallback if log_sets table is not yet migrated
+          createdLogSetId = null;
         }
-      });
+      }
+
+      let lastResult = null;
+      let failedCount = 0;
+      const totalActionable = actionable.length;
+      const updatedState = new Map(selectedFiles.map((item) => [item.id, item]));
+
+      for (let i = 0; i < totalActionable; i += 1) {
+        const entry = actionable[i];
+        setUploadStatusText(`Uploading & analyzing file ${i + 1} of ${totalActionable}: ${entry.file.name}`);
+        setSelectedFiles((prev) =>
+          prev.map((it) => (it.id === entry.id ? { ...it, status: 'uploading', error: '' } : it))
+        );
+
+        try {
+          const data = await uploadLogFileApi(
+            entry.file,
+            (evt) => {
+              if (evt.total) {
+                const fileFrac = evt.loaded / evt.total;
+                const overall = Math.round(((i + fileFrac) / totalActionable) * 100);
+                setUploadProgress(Math.min(99, overall));
+              }
+            },
+            {
+              logSetId: createdLogSetId,
+              logSetName: logSetName.trim() || defaultSetName,
+            }
+          );
+          lastResult = data;
+          if (!createdLogSetId && data?.log_set_id) {
+            createdLogSetId = data.log_set_id;
+            setPendingLogSetId(createdLogSetId);
+          }
+          const completedEntry = { ...entry, status: 'completed', error: '', result: data };
+          updatedState.set(entry.id, completedEntry);
+          setSelectedFiles((prev) =>
+            prev.map((it) => (it.id === entry.id ? completedEntry : it))
+          );
+        } catch (fileErr) {
+          failedCount += 1;
+          const msg =
+            fileErr?.response?.data?.detail ||
+            fileErr?.message ||
+            'File upload and processing failed.';
+          const failedEntry = { ...entry, status: 'failed', error: msg };
+          updatedState.set(entry.id, failedEntry);
+          setSelectedFiles((prev) =>
+            prev.map((it) => (it.id === entry.id ? failedEntry : it))
+          );
+        }
+      }
+
+      const allItems = Array.from(updatedState.values());
+      const completedItems = allItems.filter((it) => it.status === 'completed');
+      const totalRecords = completedItems.reduce(
+        (acc, it) => acc + Number(it.result?.summary?.parsed_records || 0),
+        0
+      );
+      const totalFlagged = completedItems.reduce(
+        (acc, it) => acc + Number(it.result?.summary?.flagged_records || 0),
+        0
+      );
+
+      if (failedCount > 0) {
+        if (createdLogSetId && completedItems.length > 0) {
+          setActiveLogSetId(createdLogSetId);
+          await refreshLogSets();
+          await loadJobs();
+        }
+        setValidationError(
+          `${failedCount} file(s) failed to process. Already-completed files are preserved — click "Retry Failed Files" to retry only the failed file(s).`
+        );
+        return;
+      }
+
+      if (createdLogSetId) {
+        try {
+          await finalizeLogSetApi(createdLogSetId);
+        } catch {
+          // Non-fatal if already finalized
+        }
+        setActiveLogSetId(createdLogSetId);
+        await refreshLogSets();
+      }
+
       setUploadProgress(100);
-      setUploadResult(data);
-      setSelectedFile(null);
+      setUploadStatusText('');
+      setUploadResult({
+        ...(lastResult || {}),
+        batchSummary: {
+          files_count: allItems.length,
+          parsed_records: totalRecords,
+          flagged_records: totalFlagged,
+          log_set_id: createdLogSetId,
+        },
+      });
+      setSelectedFiles([]);
+      setPendingLogSetId('');
+      setLogSetName('');
+      setLogSetDescription('');
       setPage(0);
       await loadJobs();
     } catch (err) {
@@ -214,6 +358,7 @@ function LogAnalysisPage() {
       );
     } finally {
       setUploading(false);
+      setUploadStatusText('');
     }
   };
 
@@ -227,7 +372,7 @@ function LogAnalysisPage() {
       const file = new File([sample.csv_content], sample.filename || 'sample_auth_logs.csv', {
         type: sample.content_type || 'text/csv',
       });
-      setSelectedFile(file);
+      handleSelectFiles([file]);
     } catch (err) {
       setValidationError(
         err?.response?.data?.detail ||
@@ -289,10 +434,11 @@ function LogAnalysisPage() {
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         accept=".log,.csv,.txt,text/plain,text/csv"
         className="d-none"
         onChange={handleFileInputChange}
-        aria-label="Choose security log file"
+        aria-label="Choose security log files"
       />
 
       <div className="cbl-dash-card mb-4">
@@ -337,35 +483,92 @@ function LogAnalysisPage() {
           </div>
         </div>
 
-        {selectedFile ? (
-          <div className="cbl-log-selected-bar mt-3">
-            <div className="d-flex align-items-center gap-2 min-w-0">
-              <FileText size={18} className="text-primary flex-shrink-0" />
-              <div className="text-truncate fw-semibold">{selectedFile.name}</div>
-              <span className="badge rounded-pill text-bg-light border text-secondary">
-                {formatBytes(selectedFile.size)}
-              </span>
+        {selectedFiles.length > 0 ? (
+          <div className="mt-3 p-3 rounded-3 border bg-light-subtle">
+            <div className="row g-2 mb-3">
+              <div className="col-md-6">
+                <label className="form-label small fw-semibold mb-1">Log Set Name</label>
+                <input
+                  type="text"
+                  className="form-control form-control-sm"
+                  placeholder={selectedFiles.length === 1 ? selectedFiles[0].file.name : `Log Set (${selectedFiles.length} files)`}
+                  value={logSetName}
+                  onChange={(e) => setLogSetName(e.target.value)}
+                  disabled={uploading}
+                />
+              </div>
+              <div className="col-md-6">
+                <label className="form-label small fw-semibold mb-1">Investigation Notes (Optional)</label>
+                <input
+                  type="text"
+                  className="form-control form-control-sm"
+                  placeholder="e.g., Auth + Firewall logs for incident triage"
+                  value={logSetDescription}
+                  onChange={(e) => setLogSetDescription(e.target.value)}
+                  disabled={uploading}
+                />
+              </div>
             </div>
 
-            <div className="d-flex align-items-center gap-2">
+            <div className="d-flex flex-column gap-2 mb-3">
+              {selectedFiles.map((entry) => (
+                <div key={entry.id} className="cbl-log-selected-bar">
+                  <div className="d-flex align-items-center gap-2 min-w-0">
+                    <FileText size={16} className="text-primary flex-shrink-0" />
+                    <div className="text-truncate fw-semibold small">{entry.file.name}</div>
+                    <span className="badge rounded-pill text-bg-light border text-secondary">
+                      {formatBytes(entry.file.size)}
+                    </span>
+                    {entry.status === 'completed' ? (
+                      <span className="badge rounded-pill text-bg-success">Completed</span>
+                    ) : entry.status === 'uploading' ? (
+                      <span className="badge rounded-pill text-bg-primary">Uploading...</span>
+                    ) : entry.status === 'failed' ? (
+                      <span className="badge rounded-pill text-bg-danger" title={entry.error}>
+                        Failed
+                      </span>
+                    ) : (
+                      <span className="badge rounded-pill text-bg-secondary">Pending</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                    onClick={() =>
+                      setSelectedFiles((prev) => prev.filter((item) => item.id !== entry.id))
+                    }
+                    disabled={uploading || entry.status === 'completed'}
+                    aria-label={`Remove ${entry.file.name}`}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="d-flex justify-content-end gap-2">
               <button
                 type="button"
-                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-                onClick={() => setSelectedFile(null)}
+                className="btn btn-sm btn-outline-secondary"
+                onClick={() => {
+                  setSelectedFiles([]);
+                  setPendingLogSetId('');
+                }}
                 disabled={uploading}
-                aria-label="Remove selected file"
               >
-                <X size={14} />
-                <span>Remove</span>
+                Clear All
               </button>
-
               <button
                 type="button"
                 className="btn btn-sm btn-primary cbl-log-upload-btn"
                 onClick={handleUploadSubmit}
-                disabled={uploading}
+                disabled={uploading || selectedFiles.every((item) => item.status === 'completed')}
               >
-                {uploading ? 'Processing...' : 'Analyze & Upload'}
+                {uploading
+                  ? 'Processing Log Set...'
+                  : selectedFiles.some((item) => item.status === 'failed')
+                    ? `Retry Failed Files (${selectedFiles.filter((item) => item.status !== 'completed').length})`
+                    : `Analyze & Upload (${selectedFiles.length} ${selectedFiles.length === 1 ? 'file' : 'files'})`}
               </button>
             </div>
           </div>
@@ -375,9 +578,10 @@ function LogAnalysisPage() {
           <div className="mt-3">
             <div className="d-flex justify-content-between small text-secondary mb-1">
               <span>
-                {uploadProgress < 100
-                  ? 'Uploading log file...'
-                  : 'Parsing records & running ML threat detection...'}
+                {uploadStatusText ||
+                  (uploadProgress < 100
+                    ? 'Uploading log files...'
+                    : 'Parsing records & running ML threat detection...')}
               </span>
               <span>{uploadProgress}%</span>
             </div>

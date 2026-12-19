@@ -135,6 +135,7 @@ class ThreatIntelligenceService:
         queried_at: str,
         expires_at: str | None,
         analysis_job_id: str | None = None,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
         alert_ids, incident_ids = self._find_related_records(user_id, ip_address)
         payload = {
@@ -149,6 +150,7 @@ class ThreatIntelligenceService:
             "related_alert_ids": alert_ids,
             "related_incident_ids": incident_ids,
             "analysis_job_id": analysis_job_id,
+            **({"log_set_id": log_set_id} if log_set_id else {}),
             "queried_at": queried_at,
             "expires_at": expires_at,
         }
@@ -161,6 +163,7 @@ class ThreatIntelligenceService:
         investigation_type: str = "manual",
         force_refresh: bool = False,
         analysis_job_id: str | None = None,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
         """Validate, check cache, query VirusTotal + AbuseIPDB, normalize, and persist."""
         if investigation_type not in VALID_INVESTIGATION_TYPES:
@@ -194,6 +197,7 @@ class ThreatIntelligenceService:
                 queried_at=queried_at,
                 expires_at=None,
                 analysis_job_id=analysis_job_id,
+                log_set_id=log_set_id,
             )
             return self._serialize_lookup(saved, cached=False)
 
@@ -234,6 +238,7 @@ class ThreatIntelligenceService:
                 queried_at=queried_at,
                 expires_at=expires_at,
                 analysis_job_id=analysis_job_id,
+                log_set_id=log_set_id,
             )
             return self._serialize_lookup(saved, cached=False)
         finally:
@@ -330,6 +335,7 @@ class ThreatIntelligenceService:
             investigation_type=existing.get("lookup_type") or "manual",
             force_refresh=True,
             analysis_job_id=existing.get("analysis_job_id"),
+            log_set_id=existing.get("log_set_id"),
         )
 
     def enrich_suspicious_ips_for_job(
@@ -337,6 +343,7 @@ class ThreatIntelligenceService:
         user_id: str,
         analysis_job_id: str,
         suspicious_rows: list[dict[str, Any]],
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
         """Automatically enrich unique suspicious public IPs after log processing."""
         unique_candidates: list[str] = []
@@ -369,6 +376,7 @@ class ThreatIntelligenceService:
                             ip,
                             investigation_type="automatic",
                             analysis_job_id=analysis_job_id,
+                            log_set_id=log_set_id,
                         )
                     )
                 except Exception:
@@ -392,6 +400,7 @@ class ThreatIntelligenceService:
                     queried_at=datetime.now(timezone.utc).isoformat(),
                     expires_at=None,
                     analysis_job_id=analysis_job_id,
+                    log_set_id=log_set_id,
                 )
                 enriched.append(self._serialize_lookup(saved, cached=False))
                 continue
@@ -402,6 +411,7 @@ class ThreatIntelligenceService:
                     ip,
                     investigation_type="automatic",
                     analysis_job_id=analysis_job_id,
+                    log_set_id=log_set_id,
                 )
                 enriched.append(res)
                 if not res.get("cached"):
@@ -415,8 +425,9 @@ class ThreatIntelligenceService:
             "results": enriched,
         }
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        rows = self.repo.list_for_user(self.TABLE, user_id, limit=1000, offset=0)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        rows = self.repo.list_for_user(self.TABLE, user_id, filters=flt, limit=1000, offset=0)
         highly_suspicious = sum(1 for r in rows if r.get("verdict") == "HIGHLY SUSPICIOUS")
         suspicious = sum(1 for r in rows if r.get("verdict") == "SUSPICIOUS")
         partial = sum(1 for r in rows if r.get("lookup_status") == "PARTIAL")
@@ -439,10 +450,13 @@ class ThreatIntelligenceService:
         status: str = "ALL",
         limit: int = 20,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
         rows = self.repo.list_for_user(
             self.TABLE,
             user_id,
+            filters=flt,
             limit=1000,
             offset=0,
             order_by="queried_at",

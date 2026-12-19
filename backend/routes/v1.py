@@ -25,6 +25,7 @@ from services.feedback_service import FeedbackService
 from services.incident_management_service import IncidentManagementService
 from services.incident_service import IncidentService
 from services.log_analysis_service import LogAnalysisService
+from services.log_set_service import LogSetService
 from services.profile_service import ProfileConflictError, ProfileService
 from services.recommendation_service import RecommendationService
 from services.report_service import ReportService
@@ -62,6 +63,7 @@ def _get_services() -> dict[str, Any]:
             "feedback": FeedbackService(),
             "dashboard": DashboardService(),
             "log_analysis": LogAnalysisService(),
+            "log_set": LogSetService(),
             "threat_detection": ThreatDetectionService(),
             "risk_assessment": RiskAssessmentService(),
             "recommendation": RecommendationService(),
@@ -422,8 +424,9 @@ def get_profile_activity():
 @_handle_service_errors
 def get_dashboard_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    summary = services["dashboard"].get_summary(user_id)
+    summary = services["dashboard"].get_summary(user_id, log_set_id=log_set_id)
     return jsonify(summary), 200
 
 
@@ -433,8 +436,9 @@ def get_dashboard_summary():
 def get_dashboard_recent_alerts():
     user_id = g.current_user["user_id"]
     limit, _ = _parse_pagination(default_limit=10, max_limit=50)
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    alerts = services["dashboard"].get_recent_alerts(user_id, limit=limit)
+    alerts = services["dashboard"].get_recent_alerts(user_id, limit=limit, log_set_id=log_set_id)
     return jsonify({"alerts": alerts, "count": len(alerts)}), 200
 
 
@@ -443,8 +447,9 @@ def get_dashboard_recent_alerts():
 @_handle_service_errors
 def get_dashboard_risk_distribution():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    distribution = services["dashboard"].get_risk_distribution(user_id)
+    distribution = services["dashboard"].get_risk_distribution(user_id, log_set_id=log_set_id)
     return jsonify(distribution), 200
 
 
@@ -454,8 +459,9 @@ def get_dashboard_risk_distribution():
 def get_dashboard_recent_incidents():
     user_id = g.current_user["user_id"]
     limit, _ = _parse_pagination(default_limit=10, max_limit=50)
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    incidents = services["dashboard"].get_recent_incidents(user_id, limit=limit)
+    incidents = services["dashboard"].get_recent_incidents(user_id, limit=limit, log_set_id=log_set_id)
     return jsonify({"incidents": incidents, "count": len(incidents)}), 200
 
 
@@ -465,9 +471,97 @@ def get_dashboard_recent_incidents():
 def get_dashboard_activity_timeline():
     user_id = g.current_user["user_id"]
     range_key = request.args.get("range", "24h")
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    data = services["dashboard"].get_activity_timeline(user_id, range_key=range_key)
+    data = services["dashboard"].get_activity_timeline(user_id, range_key=range_key, log_set_id=log_set_id)
     return jsonify(data), 200
+
+
+# ---------------------------------------------------------------------------
+# Log Sets (Parent Investigation Containers)
+# ---------------------------------------------------------------------------
+
+
+@v1_bp.route("/log-sets", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def list_log_sets_route():
+    user_id = g.current_user["user_id"]
+    limit, offset = _parse_pagination(default_limit=50, max_limit=100)
+    services = _get_services()
+    items = services["log_set"].list_log_sets(user_id=user_id, limit=limit, offset=offset)
+    return jsonify({"log_sets": items, "count": len(items)}), 200
+
+
+@v1_bp.route("/log-sets", methods=["POST"])
+@require_auth
+@_handle_service_errors
+def create_log_set_route():
+    user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object.")
+    services = _get_services()
+    created = services["log_set"].create_log_set(
+        user_id=user_id,
+        name=str(payload.get("name") or ""),
+        description=str(payload.get("description") or ""),
+        source_summary=str(payload.get("source_summary") or ""),
+        status=str(payload.get("status") or "ACTIVE"),
+        email=g.current_user.get("email"),
+    )
+    return jsonify({"log_set": created}), 201
+
+
+@v1_bp.route("/log-sets/<log_set_id>", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def get_log_set_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    details = services["log_set"].get_log_set_details(log_set_id, user_id)
+    if details is None:
+        raise LookupError("Log Set not found.")
+    return jsonify(details), 200
+
+
+@v1_bp.route("/log-sets/<log_set_id>", methods=["PATCH"])
+@require_auth
+@_handle_service_errors
+def update_log_set_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object.")
+    services = _get_services()
+    updated = services["log_set"].update_log_set(log_set_id, user_id, payload)
+    if updated is None:
+        raise LookupError("Log Set not found.")
+    return jsonify({"log_set": updated}), 200
+
+
+@v1_bp.route("/log-sets/<log_set_id>", methods=["DELETE"])
+@require_auth
+@_handle_service_errors
+def delete_log_set_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    deleted = services["log_set"].delete_log_set(log_set_id, user_id)
+    if not deleted:
+        raise LookupError("Log Set not found.")
+    return jsonify({"deleted": True, "id": log_set_id}), 200
+
+
+@v1_bp.route("/log-sets/<log_set_id>/finalize", methods=["POST"])
+@require_auth
+@_handle_service_errors
+def finalize_log_set_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    updated = services["log_set"].refresh_log_set_summary(log_set_id, user_id)
+    if updated is None:
+        raise LookupError("Log Set not found.")
+    return jsonify({"log_set": updated}), 200
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +678,8 @@ def upload_log_file():
             raw_bytes=raw_bytes,
             mime_type=mime_type,
             email=g.current_user.get("email"),
+            log_set_id=request.form.get("log_set_id") or None,
+            log_set_name=request.form.get("log_set_name") or None,
         )
     else:
         payload = request.get_json(silent=True)
@@ -595,6 +691,8 @@ def upload_log_file():
             filename=str(payload.get("filename") or _Path(str(payload["storage_path"])).name),
             mime_type=payload.get("mime_type"),
             email=g.current_user.get("email"),
+            log_set_id=payload.get("log_set_id") or None,
+            log_set_name=payload.get("log_set_name") or None,
         )
     job = result["job"]
     _safe_audit(
@@ -631,6 +729,7 @@ def list_log_jobs():
     search = request.args.get("search", "")
     status = request.args.get("status", "")
     sort = request.args.get("sort", "newest")
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
     result = services["log_analysis"].list_jobs(
         user_id=user_id,
@@ -639,6 +738,7 @@ def list_log_jobs():
         sort=sort,
         limit=limit,
         offset=offset,
+        log_set_id=log_set_id,
     )
     return jsonify(result), 200
 
@@ -699,8 +799,9 @@ def download_log_job_file(job_id: str):
 @_handle_service_errors
 def get_threat_detection_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["threat_detection"].get_summary(user_id)), 200
+    return jsonify(services["threat_detection"].get_summary(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/threat-detection/results", methods=["GET"])
@@ -715,6 +816,7 @@ def list_threat_detection_results():
     method = request.args.get("method", "ALL")
     sort_by = request.args.get("sort_by", "time")
     sort_dir = request.args.get("sort_dir", "desc")
+    log_set_id = request.args.get("log_set_id") or None
     if sort_by not in ("time", "score"):
         raise ValueError("sort_by must be 'time' or 'score'")
     if sort_dir not in ("asc", "desc"):
@@ -731,6 +833,7 @@ def list_threat_detection_results():
             sort_dir=sort_dir,
             limit=limit,
             offset=offset,
+            log_set_id=log_set_id,
         )
     ), 200
 
@@ -774,8 +877,9 @@ def run_threat_detection():
 @_handle_service_errors
 def get_threat_detection_ml_analysis():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["threat_detection"].get_ml_analysis(user_id)), 200
+    return jsonify(services["threat_detection"].get_ml_analysis(user_id, log_set_id=log_set_id)), 200
 
 
 # ---------------------------------------------------------------------------
@@ -788,8 +892,9 @@ def get_threat_detection_ml_analysis():
 @_handle_service_errors
 def get_risk_assessment_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["risk_assessment"].get_summary(user_id)), 200
+    return jsonify(services["risk_assessment"].get_summary(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/risk-assessment/distribution", methods=["GET"])
@@ -797,8 +902,9 @@ def get_risk_assessment_summary():
 @_handle_service_errors
 def get_risk_assessment_distribution():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["risk_assessment"].get_distribution(user_id)), 200
+    return jsonify(services["risk_assessment"].get_distribution(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/risk-assessment/results", methods=["GET"])
@@ -812,6 +918,7 @@ def list_risk_assessment_results():
     method = request.args.get("method", "ALL")
     sort_by = request.args.get("sort_by", "risk_score")
     sort_dir = request.args.get("sort_dir", "desc")
+    log_set_id = request.args.get("log_set_id") or None
     if sort_by not in ("risk_score", "assessed_at"):
         raise ValueError("sort_by must be 'risk_score' or 'assessed_at'")
     if sort_dir not in ("asc", "desc"):
@@ -827,6 +934,7 @@ def list_risk_assessment_results():
             sort_dir=sort_dir,
             limit=limit,
             offset=offset,
+            log_set_id=log_set_id,
         )
     ), 200
 
@@ -1000,8 +1108,9 @@ def generate_alert_recommendation(alert_id: str):
 @_handle_service_errors
 def get_recommendations_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["recommendation"].get_summary(user_id)), 200
+    return jsonify(services["recommendation"].get_summary(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/recommendations/distribution", methods=["GET"])
@@ -1009,8 +1118,9 @@ def get_recommendations_summary():
 @_handle_service_errors
 def get_recommendations_distribution():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["recommendation"].get_priority_distribution(user_id)), 200
+    return jsonify(services["recommendation"].get_priority_distribution(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/recommendations", methods=["GET"])
@@ -1025,6 +1135,7 @@ def list_recommendations():
     category = request.args.get("category", "ALL")
     sort_by = request.args.get("sort_by", "priority")
     sort_dir = request.args.get("sort_dir", "desc")
+    log_set_id = request.args.get("log_set_id") or None
     if sort_by not in ("priority", "created_at"):
         raise ValueError("sort_by must be 'priority' or 'created_at'")
     if sort_dir not in ("asc", "desc"):
@@ -1041,6 +1152,7 @@ def list_recommendations():
             sort_dir=sort_dir,
             limit=limit,
             offset=offset,
+            log_set_id=log_set_id,
         )
     ), 200
 
@@ -1161,8 +1273,9 @@ def update_recommendation_status(rec_id: str):
 @_handle_service_errors
 def get_incidents_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["incident_management"].get_summary(user_id)), 200
+    return jsonify(services["incident_management"].get_summary(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/incidents/distribution", methods=["GET"])
@@ -1170,8 +1283,9 @@ def get_incidents_summary():
 @_handle_service_errors
 def get_incidents_distribution():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["incident_management"].get_severity_distribution(user_id)), 200
+    return jsonify(services["incident_management"].get_severity_distribution(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/incidents", methods=["POST"])
@@ -1217,6 +1331,7 @@ def list_incidents():
         assigned_to = request.args.get("assigned_to", "ALL")
         sort_by = request.args.get("sort_by", "created_at")
         sort_dir = request.args.get("sort_dir", "desc")
+        log_set_id = request.args.get("log_set_id") or None
         if sort_by not in ("created_at", "severity"):
             raise ValueError("sort_by must be 'created_at' or 'severity'")
         if sort_dir not in ("asc", "desc"):
@@ -1233,6 +1348,7 @@ def list_incidents():
                 sort_dir=sort_dir,
                 limit=limit,
                 offset=offset,
+                log_set_id=log_set_id,
             )
         ), 200
 
@@ -1463,8 +1579,9 @@ def list_audit_logs():
 @_handle_service_errors
 def get_reports_summary():
     user_id = g.current_user["user_id"]
+    log_set_id = request.args.get("log_set_id") or None
     services = _get_services()
-    return jsonify(services["report"].get_report_summary(user_id)), 200
+    return jsonify(services["report"].get_report_summary(user_id, log_set_id=log_set_id)), 200
 
 
 @v1_bp.route("/reports/generate", methods=["POST"])

@@ -21,6 +21,7 @@ import {
   YAxis,
 } from 'recharts';
 import IncidentDetailsView from '../components/incidents/IncidentDetailsView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../hooks/useAuth';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -82,6 +83,7 @@ function IncidentManagementPage() {
   const [errorMessage, setErrorMessage] = useState('');
 
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 280);
   const [severityFilter, setSeverityFilter] = useState('ALL');
@@ -110,8 +112,8 @@ function IncidentManagementPage() {
     setLoadingOverview(true);
     try {
       const [sumData, distData] = await Promise.all([
-        fetchIncidentsSummaryApi(),
-        fetchIncidentsDistributionApi(),
+        fetchIncidentsSummaryApi(activeLogSetId || null),
+        fetchIncidentsDistributionApi(activeLogSetId || null),
       ]);
       setSummary(sumData);
       setDistribution(distData?.distribution || []);
@@ -127,7 +129,7 @@ function IncidentManagementPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadIncidents = useCallback(async (signal) => {
     setLoadingList(true);
@@ -142,6 +144,7 @@ function IncidentManagementPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -158,7 +161,7 @@ function IncidentManagementPage() {
     } finally {
       setLoadingList(false);
     }
-  }, [debouncedSearch, severityFilter, statusFilter, sortBy, sortDir, page, pageSize]);
+  }, [debouncedSearch, severityFilter, statusFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
 
   useEffect(() => {
     loadOverview();
@@ -175,7 +178,12 @@ function IncidentManagementPage() {
     setCreateError('');
     setLoadingAlerts(true);
     try {
-      const res = await fetchThreatDetectionResultsApi({ limit: 50, sort_by: 'score', sort_dir: 'desc' });
+      const res = await fetchThreatDetectionResultsApi({
+        limit: 50,
+        sort_by: 'score',
+        sort_dir: 'desc',
+        ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+      });
       const items = res.results || [];
       setEligibleAlerts(items);
       if (items.length > 0) {

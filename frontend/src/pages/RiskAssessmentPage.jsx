@@ -21,6 +21,7 @@ import {
   YAxis,
 } from 'recharts';
 import RiskAssessmentDetailsView from '../components/risk/RiskAssessmentDetailsView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
@@ -68,6 +69,7 @@ function RiskAssessmentPage() {
   const [errorMessage, setErrorMessage] = useState('');
 
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 280);
   const [riskFilter, setRiskFilter] = useState('ALL');
@@ -82,8 +84,8 @@ function RiskAssessmentPage() {
     setLoadingOverview(true);
     try {
       const [sumData, distData] = await Promise.all([
-        fetchRiskAssessmentSummaryApi(),
-        fetchRiskAssessmentDistributionApi(),
+        fetchRiskAssessmentSummaryApi(activeLogSetId || null),
+        fetchRiskAssessmentDistributionApi(activeLogSetId || null),
       ]);
       setSummary(sumData);
       setDistribution(distData);
@@ -96,7 +98,7 @@ function RiskAssessmentPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadResults = useCallback(async (signal) => {
     setLoadingResults(true);
@@ -111,6 +113,7 @@ function RiskAssessmentPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -127,7 +130,7 @@ function RiskAssessmentPage() {
     } finally {
       setLoadingResults(false);
     }
-  }, [debouncedSearch, riskFilter, methodFilter, sortBy, sortDir, page, pageSize]);
+  }, [debouncedSearch, riskFilter, methodFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
 
   useEffect(() => {
     loadOverview();

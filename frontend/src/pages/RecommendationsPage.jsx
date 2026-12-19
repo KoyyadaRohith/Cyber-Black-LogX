@@ -21,6 +21,7 @@ import {
   YAxis,
 } from 'recharts';
 import RecommendationDetailsView from '../components/recommendations/RecommendationDetailsView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
@@ -82,6 +83,7 @@ function RecommendationsPage() {
   const [genMessage, setGenMessage] = useState('');
 
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebouncedValue(searchQuery, 280);
   const [priorityFilter, setPriorityFilter] = useState('ALL');
@@ -103,8 +105,8 @@ function RecommendationsPage() {
     setLoadingOverview(true);
     try {
       const [sumData, distData] = await Promise.all([
-        fetchRecommendationsSummaryApi(),
-        fetchRecommendationsDistributionApi(),
+        fetchRecommendationsSummaryApi(activeLogSetId || null),
+        fetchRecommendationsDistributionApi(activeLogSetId || null),
       ]);
       setSummary(sumData);
       setDistribution(distData?.distribution || []);
@@ -118,7 +120,7 @@ function RecommendationsPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadRecommendations = useCallback(async (signal) => {
     setLoadingList(true);
@@ -133,6 +135,7 @@ function RecommendationsPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -149,7 +152,7 @@ function RecommendationsPage() {
     } finally {
       setLoadingList(false);
     }
-  }, [debouncedSearch, priorityFilter, statusFilter, sortBy, sortDir, page, pageSize]);
+  }, [debouncedSearch, priorityFilter, statusFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
 
   useEffect(() => {
     loadOverview();

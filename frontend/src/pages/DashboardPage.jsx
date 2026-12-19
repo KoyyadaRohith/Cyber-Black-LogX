@@ -23,6 +23,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { useLogSet } from '../context/LogSetContext';
 import { useAuth } from '../hooks/useAuth';
 import { useDashboardShell } from '../components/layout/DashboardLayout';
 import {
@@ -95,6 +96,7 @@ function ActivityTooltip({ active, payload, label }) {
 
 function DashboardPage() {
   const { user, profile } = useAuth();
+  const { activeLogSetId } = useLogSet();
   const { searchQuery, setPendingAlertsCount } = useDashboardShell();
 
   const [timeRange, setTimeRange] = useState('24h');
@@ -127,9 +129,9 @@ function DashboardPage() {
     setErrorMessage('');
     try {
       const [summaryRes, riskRes, alertsRes] = await Promise.all([
-        fetchDashboardSummary(),
-        fetchDashboardRiskDistribution(),
-        fetchDashboardRecentAlerts(8),
+        fetchDashboardSummary(activeLogSetId || null),
+        fetchDashboardRiskDistribution(activeLogSetId || null),
+        fetchDashboardRecentAlerts(8, activeLogSetId || null),
       ]);
 
       setSummary(summaryRes);
@@ -147,12 +149,12 @@ function DashboardPage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [setPendingAlertsCount]);
+  }, [setPendingAlertsCount, activeLogSetId]);
 
   const loadTimeline = useCallback(async (selectedRange) => {
     setLoadingTimeline(true);
     try {
-      const timelineRes = await fetchDashboardTimeline(selectedRange);
+      const timelineRes = await fetchDashboardTimeline(selectedRange, activeLogSetId || null);
       setTimelineState({
         range: timelineRes?.range || selectedRange,
         has_activity: Boolean(timelineRes?.has_activity),
@@ -167,7 +169,7 @@ function DashboardPage() {
     } finally {
       setLoadingTimeline(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   useEffect(() => {
     loadOverviewData();

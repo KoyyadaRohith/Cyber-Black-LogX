@@ -23,6 +23,7 @@ import BulkActionToolbar, {
   formatAnalystReviewLabel,
 } from '../components/common/BulkActionToolbar';
 import ThreatDetectionDetailsView from '../components/threats/ThreatDetectionDetailsView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../hooks/useAuth';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -55,6 +56,7 @@ function getSeverityBadgeClass(severity) {
 function ThreatDetectionPage() {
   const { user } = useAuth();
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [activeTab, setActiveTab] = useState('results');
   const [selectedDetectionId, setSelectedDetectionId] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
@@ -90,7 +92,7 @@ function ThreatDetectionPage() {
   const loadSummary = useCallback(async () => {
     setLoadingSummary(true);
     try {
-      const data = await fetchThreatDetectionSummaryApi();
+      const data = await fetchThreatDetectionSummaryApi(activeLogSetId || null);
       setSummary(data);
     } catch (err) {
       setErrorMessage(
@@ -101,7 +103,7 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingSummary(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadResults = useCallback(async (signal) => {
     setLoadingResults(true);
@@ -117,6 +119,7 @@ function ThreatDetectionPage() {
           sort_dir: sortDir,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -133,12 +136,12 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingResults(false);
     }
-  }, [debouncedSearch, statusFilter, severityFilter, methodFilter, sortBy, sortDir, page, pageSize]);
+  }, [debouncedSearch, statusFilter, severityFilter, methodFilter, sortBy, sortDir, page, pageSize, activeLogSetId]);
 
   const loadMlAnalysis = useCallback(async () => {
     setLoadingMl(true);
     try {
-      const data = await fetchThreatDetectionMlAnalysisApi();
+      const data = await fetchThreatDetectionMlAnalysisApi(activeLogSetId || null);
       setMlAnalysis(data);
     } catch (err) {
       setErrorMessage(
@@ -149,7 +152,7 @@ function ThreatDetectionPage() {
     } finally {
       setLoadingMl(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   useEffect(() => {
     loadSummary();

@@ -103,10 +103,15 @@ class RiskAssessmentService:
     def __init__(self, repo: SupabaseRepository | None = None) -> None:
         self.repo = repo or SupabaseRepository()
 
-    def _load_user_context(self, user_id: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, limit=1000, offset=0)
+    def _load_user_context(
+        self,
+        user_id: str,
+        log_set_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
+        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
 
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
         parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -159,8 +164,9 @@ class RiskAssessmentService:
             "analyst_status": alert.get("analyst_status") or "PENDING_REVIEW",
         }
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
         critical = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "HIGH")
         medium = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "MEDIUM")
@@ -175,8 +181,9 @@ class RiskAssessmentService:
             "low_risk_count": low,
         }
 
-    def get_distribution(self, user_id: str) -> dict[str, Any]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
+    def get_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
         total = len(alerts)
         critical = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "HIGH")
@@ -227,8 +234,9 @@ class RiskAssessmentService:
         sort_dir: str = "desc",
         limit: int = 20,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
-        alerts, jobs_by_id, parsed_by_key = self._load_user_context(user_id)
+        alerts, jobs_by_id, parsed_by_key = self._load_user_context(user_id, log_set_id=log_set_id)
         items = [self._serialize_assessment(a, jobs_by_id, parsed_by_key) for a in alerts]
 
         q = (search or "").strip().lower()

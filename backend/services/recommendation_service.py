@@ -53,17 +53,18 @@ class RecommendationService:
         self.alert_service = alert_service or AlertService(repo=self.repo)
 
     def _load_context(
-        self, user_id: str
+        self, user_id: str, log_set_id: str | None = None
     ) -> tuple[
         list[dict[str, Any]],
         dict[str, dict[str, Any]],
         dict[str, dict[str, Any]],
         dict[tuple[str, str], dict[str, Any]],
     ]:
-        recs = self.repo.list_for_user("security_recommendations", user_id, limit=1000, offset=0)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, limit=1000, offset=0)
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
+        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
 
         alerts_by_id = {str(a["id"]): a for a in alerts if a.get("id")}
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
@@ -136,8 +137,9 @@ class RecommendationService:
             "updated_at": rec.get("updated_at") or rec.get("created_at"),
         }
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        recs = self.repo.list_for_user("security_recommendations", user_id, limit=1000, offset=0)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
         critical = sum(1 for r in recs if str(r.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for r in recs if str(r.get("risk_level", "")).upper() == "HIGH")
         pending = sum(
@@ -152,8 +154,9 @@ class RecommendationService:
             "pending_actions": pending,
         }
 
-    def get_priority_distribution(self, user_id: str) -> dict[str, Any]:
-        recs = self.repo.list_for_user("security_recommendations", user_id, limit=1000, offset=0)
+    def get_priority_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
         total = len(recs)
 
         def count_for(level: str) -> int:
@@ -186,8 +189,9 @@ class RecommendationService:
         sort_dir: str = "desc",
         limit: int = 20,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
-        recs, alerts_by_id, jobs_by_id, parsed_by_key = self._load_context(user_id)
+        recs, alerts_by_id, jobs_by_id, parsed_by_key = self._load_context(user_id, log_set_id=log_set_id)
         items = [
             self._serialize_recommendation(r, alerts_by_id, jobs_by_id, parsed_by_key)
             for r in recs
@@ -443,6 +447,7 @@ class RecommendationService:
                     "external_recommendation_id": rec["recommendation_id"],
                     "alert_id": alert_row["id"],
                     "user_id": user_id,
+                    **({"log_set_id": alert_row["log_set_id"]} if alert_row.get("log_set_id") else {}),
                     "risk_level": rec["risk_level"],
                     "recommendation_priority": rec["recommendation_priority"],
                     "recommendation_title": rec["recommendation_title"],

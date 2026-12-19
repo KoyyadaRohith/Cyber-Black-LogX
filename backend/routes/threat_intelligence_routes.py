@@ -91,7 +91,8 @@ def reset_ti_service() -> None:
 @_handle_ti_errors
 def ti_summary():
     svc = _get_ti_service()
-    return jsonify(svc.get_summary(g.current_user["user_id"])), 200
+    log_set_id = request.args.get("log_set_id") or None
+    return jsonify(svc.get_summary(g.current_user["user_id"], log_set_id=log_set_id)), 200
 
 
 @ti_bp.route("/history", methods=["GET"])
@@ -102,6 +103,7 @@ def ti_history():
     search = request.args.get("search", "")
     verdict = request.args.get("verdict", "ALL")
     status = request.args.get("status", "ALL")
+    log_set_id = request.args.get("log_set_id") or None
     try:
         limit = max(1, min(int(request.args.get("limit", "20")), 100))
         offset = max(0, int(request.args.get("offset", "0")))
@@ -115,6 +117,7 @@ def ti_history():
             status=status,
             limit=limit,
             offset=offset,
+            log_set_id=log_set_id,
         )
     ), 200
 
@@ -140,11 +143,13 @@ def ti_lookup():
         raise ValueError("Request body must be a JSON object.")
     ip_address = payload.get("ip_address")
     investigation_type = payload.get("investigation_type", "manual")
+    log_set_id = payload.get("log_set_id") or None
     svc = _get_ti_service()
     result = svc.lookup_ip(
         g.current_user["user_id"],
         ip_address,
         investigation_type=investigation_type,
+        log_set_id=log_set_id,
     )
     return jsonify({"lookup": result}), 200
 

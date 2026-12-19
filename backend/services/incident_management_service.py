@@ -72,17 +72,18 @@ class IncidentManagementService:
         return str(profile_id)
 
     def _load_context(
-        self, user_id: str
+        self, user_id: str, log_set_id: str | None = None
     ) -> tuple[
         list[dict[str, Any]],
         dict[str, dict[str, Any]],
         dict[str, dict[str, Any]],
         dict[tuple[str, str], dict[str, Any]],
     ]:
-        incidents = self.repo.list_for_user("incidents", user_id, limit=1000, offset=0)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, limit=1000, offset=0)
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
+        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
 
         alerts_by_id = {str(a["id"]): a for a in alerts if a.get("id")}
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
@@ -144,8 +145,9 @@ class IncidentManagementService:
             "closed_at": inc.get("closed_at"),
         }
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        incidents = self.repo.list_for_user("incidents", user_id, limit=1000, offset=0)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
         open_count = sum(1 for i in incidents if str(i.get("status", "")).upper() == "OPEN")
         in_prog_count = sum(
             1 for i in incidents if str(i.get("status", "")).upper() in ("INVESTIGATING", "CONTAINED")
@@ -164,8 +166,9 @@ class IncidentManagementService:
             "resolved_incidents": resolved,
         }
 
-    def get_severity_distribution(self, user_id: str) -> dict[str, Any]:
-        incidents = self.repo.list_for_user("incidents", user_id, limit=1000, offset=0)
+    def get_severity_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
         total = len(incidents)
 
         def pct(c: int) -> float:
@@ -200,8 +203,9 @@ class IncidentManagementService:
         sort_dir: str = "desc",
         limit: int = 20,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
-        incidents, alerts_by_id, jobs_by_id, parsed_by_key = self._load_context(user_id)
+        incidents, alerts_by_id, jobs_by_id, parsed_by_key = self._load_context(user_id, log_set_id=log_set_id)
         profile_names: dict[str, str | None] = {}
         items = [
             self._serialize_incident(
@@ -330,21 +334,22 @@ class IncidentManagementService:
         if not description:
             description = f"Created from alert {alert.get('external_alert_id') or alert['id']}."
 
-        inc = self.repo.insert_one(
-            "incidents",
-            {
-                "user_id": user_id,
-                "alert_id": str(alert_id),
-                "incident_title": title,
-                "description": description,
-                "severity": severity,
-                "category": category,
-                "status": "OPEN",
-                "assigned_to": assigned_to,
-                "investigation_notes": initial_note,
-                "resolution_summary": "",
-            },
-        )
+        effective_log_set_id = payload.get("log_set_id") or alert.get("log_set_id")
+        inc_payload: dict[str, Any] = {
+            "user_id": user_id,
+            "alert_id": str(alert_id),
+            "incident_title": title,
+            "description": description,
+            "severity": severity,
+            "category": category,
+            "status": "OPEN",
+            "assigned_to": assigned_to,
+            "investigation_notes": initial_note,
+            "resolution_summary": "",
+        }
+        if effective_log_set_id:
+            inc_payload["log_set_id"] = str(effective_log_set_id)
+        inc = self.repo.insert_one("incidents", inc_payload)
 
         self._record_activity(
             incident_id=inc["id"],

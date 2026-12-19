@@ -65,10 +65,15 @@ class ThreatDetectionService:
         project_root = Path(__file__).resolve().parents[2]
         self.production_dir = production_dir or (project_root / "ml" / "saved_models" / "production")
 
-    def _load_user_context(self, user_id: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, limit=1000, offset=0)
+    def _load_user_context(
+        self,
+        user_id: str,
+        log_set_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
+        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
 
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
         parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -135,9 +140,10 @@ class ThreatDetectionService:
             "threat_intelligence": ti_match,
         }
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
         completed_jobs = [j for j in jobs if str(j.get("analysis_status", "")).upper() == "COMPLETED"]
 
         suspicious = sum(1 for a in alerts if str(a.get("detection_status", "")).upper() == "SUSPICIOUS")
@@ -182,8 +188,9 @@ class ThreatDetectionService:
         sort_dir: str = "desc",
         limit: int = 20,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
-        alerts, jobs_by_id, parsed_by_key = self._load_user_context(user_id)
+        alerts, jobs_by_id, parsed_by_key = self._load_user_context(user_id, log_set_id=log_set_id)
         ti_by_ip = self._load_ti_by_ip(user_id, parsed_by_key, alerts)
         items = [self._serialize_detection(a, jobs_by_id, parsed_by_key, ti_by_ip=ti_by_ip) for a in alerts]
 
@@ -323,6 +330,7 @@ class ThreatDetectionService:
             risk_res_by_record = {r["record_id"]: r for r in assessments}
             newly_flagged = 0
 
+            job_log_set_id = job.get("log_set_id")
             alert_payloads = []
             for alert in alerts:
                 det = det_by_record[alert["record_id"]]
@@ -332,6 +340,7 @@ class ThreatDetectionService:
                         "external_alert_id": alert["alert_id"],
                         "user_id": user_id,
                         "analysis_job_id": job_id,
+                        **({"log_set_id": job_log_set_id} if job_log_set_id else {}),
                         "record_id": alert["record_id"],
                         "event_timestamp": alert["event_timestamp"],
                         "source_computer": alert.get("source_computer"),
@@ -373,6 +382,7 @@ class ThreatDetectionService:
                     "alert_id": alert_id_by_external.get(alert["alert_id"])
                     or inserted_alerts[idx]["id"],
                     "user_id": user_id,
+                    **({"log_set_id": job_log_set_id} if job_log_set_id else {}),
                     "risk_level": rec["risk_level"],
                     "recommendation_priority": rec["recommendation_priority"],
                     "recommendation_title": rec["recommendation_title"],
@@ -438,8 +448,9 @@ class ThreatDetectionService:
             "normal_found": normal_found,
         }
 
-    def get_ml_analysis(self, user_id: str) -> dict[str, Any]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000, offset=0)
+    def get_ml_analysis(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
         suspicious = sum(1 for a in alerts if str(a.get("detection_status", "")).upper() == "SUSPICIOUS")
         normal = sum(1 for a in alerts if str(a.get("detection_status", "")).upper() == "BASELINE")
 

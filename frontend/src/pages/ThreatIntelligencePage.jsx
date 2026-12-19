@@ -12,6 +12,7 @@ import {
   Shield,
   ShieldAlert,
 } from 'lucide-react';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
@@ -49,6 +50,7 @@ function ThreatIntelligencePage() {
   const [selectedLookup, setSelectedLookup] = useState(null);
 
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [ipInput, setIpInput] = useState('');
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 280);
@@ -65,12 +67,12 @@ function ThreatIntelligencePage() {
 
   const loadSummary = useCallback(async () => {
     try {
-      const sumRes = await fetchThreatIntelSummaryApi();
+      const sumRes = await fetchThreatIntelSummaryApi(activeLogSetId || null);
       setSummary(sumRes);
     } catch {
       // History call surfaces backend connectivity errors
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadHistory = useCallback(async (signal) => {
     setLoadingOverview(true);
@@ -83,6 +85,7 @@ function ThreatIntelligencePage() {
           status: statusFilter,
           limit: pageSize,
           offset: page * pageSize,
+          ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
         },
         { signal }
       );
@@ -99,7 +102,7 @@ function ThreatIntelligencePage() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [debouncedSearch, verdictFilter, statusFilter, page, pageSize]);
+  }, [debouncedSearch, verdictFilter, statusFilter, page, pageSize, activeLogSetId]);
 
   const loadData = useCallback(async () => {
     await Promise.all([loadSummary(), loadHistory()]);

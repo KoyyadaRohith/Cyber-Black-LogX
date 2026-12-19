@@ -15,6 +15,7 @@ import uuid
 
 from database.repositories.supabase_repository import SupabaseRepository
 from services.alert_service import AlertService
+from services.log_set_service import LogSetService
 from services.profile_service import ProfileService
 from services.storage_service import LOG_UPLOADS_BUCKET, StorageService, is_supabase_storage_enabled
 from services.threat_detection import build_alert_records
@@ -621,6 +622,8 @@ class LogAnalysisService:
         filename: str,
         mime_type: str | None = None,
         email: str | None = None,
+        log_set_id: str | None = None,
+        log_set_name: str | None = None,
     ) -> dict[str, Any]:
         verified_path = StorageService.verify_user_object_path(user_id, storage_path)
         self.validate_upload_metadata(filename, None, mime_type)
@@ -634,6 +637,8 @@ class LogAnalysisService:
             mime_type=mime_type,
             email=email,
             existing_stored_ref=verified_path,
+            log_set_id=log_set_id,
+            log_set_name=log_set_name,
         )
 
     def upload_and_process(
@@ -644,6 +649,8 @@ class LogAnalysisService:
         mime_type: str | None = None,
         email: str | None = None,
         existing_stored_ref: str | None = None,
+        log_set_id: str | None = None,
+        log_set_name: str | None = None,
     ) -> dict[str, Any]:
         clean_name, ext = self.validate_upload(filename, raw_bytes, mime_type)
         text = self._decode_text(raw_bytes)
@@ -668,26 +675,47 @@ class LogAnalysisService:
         # Ensure the user's profile row exists before inserting into log_analysis_jobs (FK -> profiles.id).
         self.profile_service.get_or_create_profile(user_id=user_id, email=email)
 
+        log_set_svc = LogSetService(repo=self.repo, profile_service=self.profile_service)
+        effective_log_set_id: str | None = None
+        if log_set_id:
+            existing_set = log_set_svc.get_log_set(log_set_id, user_id)
+            if not existing_set:
+                raise LookupError("Log Set not found.")
+            effective_log_set_id = existing_set["id"]
+        else:
+            try:
+                created_set = log_set_svc.create_log_set(
+                    user_id=user_id,
+                    name=(log_set_name or clean_name),
+                    source_summary=source_label,
+                    status="PROCESSING",
+                    email=email,
+                )
+                effective_log_set_id = created_set.get("id")
+            except Exception:
+                # Backward-compatible fallback if migration 012 is not yet applied
+                effective_log_set_id = None
+
         started_at = datetime.now(timezone.utc).isoformat()
-        job = self.repo.insert_one(
-            "log_analysis_jobs",
-            {
-                "user_id": user_id,
-                "dataset_source": "CUSTOM_AUTH",
-                "dataset_name": clean_name,
-                "analysis_status": "RUNNING",
-                "records_processed": 0,
-                "records_flagged": 0,
-                "started_at": started_at,
-                "stored_filename": stored_name,
-                "file_extension": ext,
-                "file_size_bytes": len(raw_bytes),
-                "mime_type": (mime_type or "text/plain").split(";")[0],
-                "source_label": source_label,
-                "total_records": 0,
-                "failed_records": 0,
-            },
-        )
+        job_payload: dict[str, Any] = {
+            "user_id": user_id,
+            "dataset_source": "CUSTOM_AUTH",
+            "dataset_name": clean_name,
+            "analysis_status": "RUNNING",
+            "records_processed": 0,
+            "records_flagged": 0,
+            "started_at": started_at,
+            "stored_filename": stored_name,
+            "file_extension": ext,
+            "file_size_bytes": len(raw_bytes),
+            "mime_type": (mime_type or "text/plain").split(";")[0],
+            "source_label": source_label,
+            "total_records": 0,
+            "failed_records": 0,
+        }
+        if effective_log_set_id:
+            job_payload["log_set_id"] = effective_log_set_id
+        job = self.repo.insert_one("log_analysis_jobs", job_payload)
 
         try:
 
@@ -709,6 +737,7 @@ class LogAnalysisService:
                     "external_alert_id": alert["alert_id"],
                     "user_id": user_id,
                     "analysis_job_id": job["id"],
+                    **({"log_set_id": effective_log_set_id} if effective_log_set_id else {}),
                     "record_id": alert["record_id"],
                     "event_timestamp": alert["event_timestamp"],
                     "source_computer": alert.get("source_computer"),
@@ -742,6 +771,7 @@ class LogAnalysisService:
                     "alert_id": alert_id_by_external.get(alert["alert_id"])
                     or inserted_alerts[idx]["id"],
                     "user_id": user_id,
+                    **({"log_set_id": effective_log_set_id} if effective_log_set_id else {}),
                     "risk_level": rec["risk_level"],
                     "recommendation_priority": rec["recommendation_priority"],
                     "recommendation_title": rec["recommendation_title"],
@@ -765,6 +795,7 @@ class LogAnalysisService:
                     {
                         "user_id": user_id,
                         "analysis_job_id": job["id"],
+                        **({"log_set_id": effective_log_set_id} if effective_log_set_id else {}),
                         "row_number": row["row_number"],
                         "record_id": row["record_id"],
                         "event_timestamp": row.get("event_timestamp"),
@@ -806,6 +837,7 @@ class LogAnalysisService:
                         user_id=user_id,
                         analysis_job_id=job["id"],
                         suspicious_rows=suspicious_rows,
+                        log_set_id=effective_log_set_id,
                     )
                 except Exception:
                     ti_summary = {"total_unique_ips": 0, "enriched_count": 0, "results": [], "status": "UNAVAILABLE"}
@@ -825,8 +857,17 @@ class LogAnalysisService:
                 },
             ) or job
 
+            log_set_obj = None
+            if effective_log_set_id:
+                try:
+                    log_set_obj = log_set_svc.refresh_log_set_summary(effective_log_set_id, user_id)
+                except Exception:
+                    log_set_obj = None
+
             return {
                 "job": self._serialize_job(updated_job),
+                "log_set_id": effective_log_set_id,
+                "log_set": log_set_obj,
                 "summary": {
                     "total_records": len(parsed_rows),
                     "parsed_records": len(valid_rows),
@@ -880,7 +921,16 @@ class LogAnalysisService:
                 except OSError:
                     pass
 
-        return self.repo.delete_for_user("log_analysis_jobs", job_id, user_id)
+        deleted = self.repo.delete_for_user("log_analysis_jobs", job_id, user_id)
+        if deleted and job.get("log_set_id"):
+            try:
+                LogSetService(repo=self.repo, profile_service=self.profile_service).refresh_log_set_summary(
+                    str(job["log_set_id"]),
+                    user_id,
+                )
+            except Exception:
+                pass
+        return bool(deleted)
 
     def list_jobs(
         self,
@@ -890,10 +940,13 @@ class LogAnalysisService:
         sort: str = "newest",
         limit: int = 10,
         offset: int = 0,
+        log_set_id: str | None = None,
     ) -> dict[str, Any]:
+        filters = {"log_set_id": log_set_id} if log_set_id else None
         all_jobs = self.repo.list_for_user(
             "log_analysis_jobs",
             user_id,
+            filters=filters,
             order_by="created_at",
             desc=(sort != "oldest"),
             limit=500,

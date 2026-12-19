@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import ReportPreviewView from '../components/reports/ReportPreviewView';
+import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import {
   deleteReportApi,
@@ -57,6 +58,7 @@ function triggerBlobDownload(blob, filename) {
 
 function ReportsPage() {
   const { settings } = useSettings();
+  const { activeLogSetId } = useLogSet();
   const [previewReportId, setPreviewReportId] = useState(null);
 
   const [summary, setSummary] = useState(null);
@@ -102,7 +104,7 @@ function ReportsPage() {
   const loadSummary = useCallback(async () => {
     setLoadingSummary(true);
     try {
-      const data = await fetchReportsSummaryApi();
+      const data = await fetchReportsSummaryApi(activeLogSetId || null);
       setSummary(data);
       setLastUpdated(
         new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -116,7 +118,7 @@ function ReportsPage() {
     } finally {
       setLoadingSummary(false);
     }
-  }, []);
+  }, [activeLogSetId]);
 
   const loadReports = useCallback(async (signal) => {
     setLoadingReports(true);
@@ -181,6 +183,7 @@ function ReportsPage() {
         start_date: dateRange === 'custom' ? startDate : undefined,
         end_date: dateRange === 'custom' ? endDate : undefined,
         export_format: exportFormat,
+        ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
       });
       await Promise.all([loadSummary(), loadReports()]);
       setStatusMessage('Security report generated successfully.');

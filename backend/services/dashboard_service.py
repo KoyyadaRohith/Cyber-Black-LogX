@@ -23,11 +23,12 @@ class DashboardService:
     def __init__(self, repo: SupabaseRepository | None = None) -> None:
         self.repo = repo or SupabaseRepository()
 
-    def get_summary(self, user_id: str) -> dict[str, Any]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000)
-        incidents = self.repo.list_for_user("incidents", user_id, limit=1000)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500)
-        recs = self.repo.list_for_user("security_recommendations", user_id, limit=1000)
+    def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000)
+        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000)
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500)
+        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000)
 
         risk_counts = Counter(a.get("risk_level") for a in alerts)
         open_incidents = sum(
@@ -56,9 +57,10 @@ class DashboardService:
             "pending_recommendations": pending_recommendations,
         }
 
-    def get_recent_alerts(self, user_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=limit)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, limit=500)
+    def get_recent_alerts(self, user_id: str, limit: int = 10, log_set_id: str | None = None) -> list[dict[str, Any]]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=limit)
+        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=500)
         parsed_by_key = {
             (str(r.get("analysis_job_id") or ""), str(r.get("record_id") or "")): r
             for r in parsed_rows
@@ -90,21 +92,24 @@ class DashboardService:
             enriched.append(item)
         return enriched
 
-    def get_risk_distribution(self, user_id: str) -> dict[str, int]:
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=1000)
+    def get_risk_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, int]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000)
         counts = Counter(a.get("risk_level") for a in alerts)
         return {lvl: counts.get(lvl, 0) for lvl in ("LOW", "MEDIUM", "HIGH", "CRITICAL")}
 
-    def get_recent_incidents(self, user_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        return self.repo.list_for_user("incidents", user_id, limit=limit)
+    def get_recent_incidents(self, user_id: str, limit: int = 10, log_set_id: str | None = None) -> list[dict[str, Any]]:
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        return self.repo.list_for_user("incidents", user_id, filters=flt, limit=limit)
 
-    def get_activity_timeline(self, user_id: str, range_key: str = "24h") -> dict[str, Any]:
+    def get_activity_timeline(self, user_id: str, range_key: str = "24h", log_set_id: str | None = None) -> dict[str, Any]:
         """Aggregate real job & alert timestamps into hourly (24h) or daily (7d/30d) buckets."""
         if range_key not in ("24h", "7d", "30d"):
             raise ValueError("range must be one of ('24h', '7d', '30d').")
 
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=200)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, limit=500)
+        flt = {"log_set_id": log_set_id} if log_set_id else None
+        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=200)
+        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=500)
 
         now = datetime.now(timezone.utc)
         buckets: list[dict[str, Any]] = []
