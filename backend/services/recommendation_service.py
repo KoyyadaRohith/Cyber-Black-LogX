@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 from services.alert_service import AlertService
 from services.threat_detection_service import _derive_activity, _format_event_time
 
@@ -61,10 +61,10 @@ class RecommendationService:
         dict[tuple[str, str], dict[str, Any]],
     ]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
+        recs = fetch_all_user_rows(self.repo, "security_recommendations", user_id, filters=flt)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        parsed_rows = fetch_all_user_rows(self.repo, "parsed_log_records", user_id, filters=flt)
 
         alerts_by_id = {str(a["id"]): a for a in alerts if a.get("id")}
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
@@ -141,24 +141,36 @@ class RecommendationService:
 
     def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
+        recs = fetch_all_user_rows(self.repo, "security_recommendations", user_id, filters=flt)
         critical = sum(1 for r in recs if str(r.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for r in recs if str(r.get("risk_level", "")).upper() == "HIGH")
-        pending = sum(
-            1
-            for r in recs
-            if str(r.get("workflow_status") or "PENDING").upper() in ("PENDING", "IN_PROGRESS")
+
+        def _is_pending(r: dict[str, Any]) -> bool:
+            st = str(r.get("workflow_status") or r.get("analyst_status") or "PENDING").upper()
+            return st in ("PENDING", "PENDING_REVIEW", "IN_PROGRESS")
+
+        pending_rows = sum(1 for r in recs if _is_pending(r))
+
+        by_log_set: dict[str, list[dict[str, Any]]] = {}
+        for r in recs:
+            key = str(r.get("log_set_id") or r.get("id") or "")
+            by_log_set.setdefault(key, []).append(r)
+
+        pending_sets = sum(
+            1 for grp in by_log_set.values() if any(_is_pending(r) for r in grp)
         )
         return {
             "total_recommendations": len(recs),
+            "total_log_sets": len(by_log_set),
             "critical_count": critical,
             "high_count": high,
-            "pending_actions": pending,
+            "pending_actions": pending_rows,
+            "pending_log_sets": pending_sets,
         }
 
     def get_priority_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
+        recs = fetch_all_user_rows(self.repo, "security_recommendations", user_id, filters=flt)
         total = len(recs)
 
         def count_for(level: str) -> int:
@@ -473,3 +485,247 @@ class RecommendationService:
             "skipped_duplicates": skipped,
             "message": f"Generated {generated} recommendation(s) from eligible alerts.",
         }
+
+    def list_grouped_for_log_set(
+        self,
+        user_id: str,
+        log_set_id: str,
+        search: str = "",
+        priority: str = "ALL",
+        status: str = "ALL",
+    ) -> dict[str, Any]:
+        """Return recommendations grouped under the parent Log Set with event evidence references."""
+        recs, alerts_by_id, jobs_by_id, parsed_by_key = self._load_context(user_id, log_set_id=log_set_id)
+        serialized = [self._serialize_recommendation(r, alerts_by_id, jobs_by_id, parsed_by_key) for r in recs]
+
+        groups: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+        for item in serialized:
+            rule_sig = tuple(sorted(str(r) for r in (item.get("matched_rule_ids") or [])))
+            key = (
+                str(item.get("title") or "Security Recommendation"),
+                str(item.get("category") or "General"),
+                rule_sig,
+            )
+            grp = groups.get(key)
+            if grp is None:
+                rule_suffix = f"::{','.join(rule_sig)}" if rule_sig else ""
+                grp = {
+                    "id": item["id"],
+                    "group_key": f"{key[0]}::{key[1]}{rule_suffix}",
+                    "log_set_id": log_set_id,
+                    "title": item["title"],
+                    "category": item["category"],
+                    "matched_rule_ids": list(rule_sig),
+                    "description": item["description"],
+                    "priority": item["priority"],
+                    "priority_label": item["priority_label"],
+                    "status": item["status"],
+                    "status_label": item["status_label"],
+                    "affected_events_count": 0,
+                    "affected_ips": [],
+                    "recommendation_ids": [],
+                    "event_references": [],
+                    "supporting_evidence": [],
+                    "investigation_steps": item.get("investigation_steps") or [],
+                    "recommended_actions": item.get("recommended_actions") or [],
+                    "prevention_guidance": item.get("prevention_guidance") or [],
+                    "limitations": item.get("limitations") or [],
+                    "analysis_job_id": item.get("analysis_job_id"),
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                    "_statuses": set(),
+                }
+                groups[key] = grp
+
+            grp["affected_events_count"] += 1
+            if item.get("id"):
+                grp["recommendation_ids"].append(item["id"])
+            if PRIORITY_ORDER.get(item["priority"], 0) > PRIORITY_ORDER.get(grp["priority"], 0):
+                grp["priority"] = item["priority"]
+                grp["priority_label"] = item["priority_label"]
+            grp["_statuses"].add(item["status"])
+
+            ip_val = item.get("source_ip")
+            if ip_val and ip_val not in grp["affected_ips"]:
+                grp["affected_ips"].append(ip_val)
+
+            for ev in item.get("supporting_evidence") or []:
+                if ev not in grp["supporting_evidence"] and len(grp["supporting_evidence"]) < 8:
+                    grp["supporting_evidence"].append(ev)
+
+            if len(grp["event_references"]) < 10:
+                grp["event_references"].append(
+                    {
+                        "alert_id": item.get("alert_id"),
+                        "external_alert_id": item.get("external_alert_id"),
+                        "related_event": item.get("related_event"),
+                        "source_ip": ip_val,
+                        "source_log_file": item.get("source_log_file"),
+                    }
+                )
+
+            if str(item.get("created_at") or "") > str(grp.get("created_at") or ""):
+                grp["created_at"] = item.get("created_at")
+            if str(item.get("updated_at") or "") > str(grp.get("updated_at") or ""):
+                grp["updated_at"] = item.get("updated_at")
+
+        result_groups: list[dict[str, Any]] = []
+        q = (search or "").strip().lower()
+        prio_norm = (priority or "ALL").strip().upper()
+        status_norm = (status or "ALL").strip().upper()
+
+        for grp in groups.values():
+            st_set = grp.pop("_statuses")
+            if "IN_PROGRESS" in st_set:
+                g_status = "IN_PROGRESS"
+            elif "PENDING" in st_set:
+                g_status = "PENDING"
+            elif "COMPLETED" in st_set:
+                g_status = "COMPLETED"
+            else:
+                g_status = "DISMISSED"
+            grp["status"] = g_status
+            grp["status_label"] = STATUS_LABEL_MAP.get(g_status, "Pending")
+
+            if prio_norm != "ALL" and grp["priority"] != prio_norm:
+                continue
+            if status_norm != "ALL" and grp["status"] != status_norm:
+                continue
+            if q:
+                haystack = " ".join(
+                    [
+                        str(grp.get("title") or ""),
+                        str(grp.get("category") or ""),
+                        str(grp.get("description") or ""),
+                        " ".join(grp.get("affected_ips") or []),
+                    ]
+                ).lower()
+                if q not in haystack:
+                    continue
+            result_groups.append(grp)
+
+        result_groups.sort(
+            key=lambda x: (PRIORITY_ORDER.get(x["priority"], 0), x["affected_events_count"]),
+            reverse=True,
+        )
+
+        # Build state-derived ordered investigation steps for the Log Set
+        total_jobs = len(jobs_by_id)
+        total_alerts = len(alerts_by_id)
+        suspicious_alerts = sum(
+            1 for a in alerts_by_id.values() if str(a.get("detection_status") or "").upper() == "SUSPICIOUS"
+        )
+        high_crit_alerts = sum(
+            1 for a in alerts_by_id.values() if str(a.get("risk_level") or "").upper() in ("HIGH", "CRITICAL")
+        )
+        try:
+            ti_rows = self.repo.list_for_user(
+                "threat_intelligence_lookups",
+                user_id,
+                filters={"log_set_id": log_set_id},
+                limit=500,
+                offset=0,
+            )
+        except Exception:
+            ti_rows = []
+        try:
+            inc_rows = self.repo.list_for_user(
+                "incidents",
+                user_id,
+                filters={"log_set_id": log_set_id},
+                limit=500,
+                offset=0,
+            )
+        except Exception:
+            inc_rows = []
+
+        pending_groups = sum(1 for g in result_groups if g.get("status") in ("PENDING", "IN_PROGRESS"))
+        completed_groups = sum(1 for g in result_groups if g.get("status") == "COMPLETED")
+        open_incs = sum(
+            1 for i in inc_rows if str(i.get("status") or "").upper() in ("OPEN", "INVESTIGATING", "CONTAINED")
+        )
+
+        investigation_workflow_steps = [
+            {
+                "step": 1,
+                "title": "Verify Log Analysis Ingestion",
+                "status": "COMPLETED" if total_jobs > 0 else "PENDING",
+                "detail": f"{total_jobs} log file(s) ingested and parsed in this Log Set.",
+            },
+            {
+                "step": 2,
+                "title": "Review Threat Detection Findings",
+                "status": "COMPLETED" if total_alerts > 0 else "PENDING",
+                "detail": f"{total_alerts} detection event(s) evaluated ({suspicious_alerts} suspicious).",
+            },
+            {
+                "step": 3,
+                "title": "Prioritize High & Critical Risk Events",
+                "status": "COMPLETED" if total_alerts > 0 else "PENDING",
+                "detail": f"{high_crit_alerts} High/Critical risk event(s) identified by Risk Engine v2.0.0.",
+            },
+            {
+                "step": 4,
+                "title": "Optional External Threat Intelligence Verification",
+                "status": "COMPLETED" if ti_rows else "OPTIONAL",
+                "detail": (
+                    f"{len(ti_rows)} indicator lookup(s) recorded for this Log Set."
+                    if ti_rows
+                    else "No manual external Threat Intelligence lookups executed yet."
+                ),
+            },
+            {
+                "step": 5,
+                "title": "Execute Grouped SOC Recommendations",
+                "status": (
+                    "COMPLETED"
+                    if result_groups and pending_groups == 0
+                    else "IN_PROGRESS"
+                    if completed_groups > 0
+                    else "PENDING"
+                ),
+                "detail": f"{completed_groups} completed, {pending_groups} pending/in-progress recommendation group(s).",
+            },
+            {
+                "step": 6,
+                "title": "Escalate or Close Linked Incidents",
+                "status": (
+                    "COMPLETED"
+                    if inc_rows and open_incs == 0
+                    else "IN_PROGRESS"
+                    if open_incs > 0
+                    else "OPTIONAL"
+                ),
+                "detail": (
+                    f"{len(inc_rows)} incident(s) linked ({open_incs} open/active)."
+                    if inc_rows
+                    else "No incidents escalated for this Log Set yet."
+                ),
+            },
+        ]
+
+        return {
+            "log_set_id": log_set_id,
+            "groups": result_groups,
+            "total": len(result_groups),
+            "total_underlying_events": len(serialized),
+            "investigation_workflow_steps": investigation_workflow_steps,
+        }
+
+    def update_grouped_status(
+        self,
+        user_id: str,
+        log_set_id: str,
+        recommendation_ids: list[str],
+        status: str,
+        analyst_notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Update workflow status for all recommendations in a Log Set group."""
+        if not isinstance(recommendation_ids, list) or not recommendation_ids:
+            raise ValueError("recommendation_ids must be a non-empty list.")
+        return self.bulk_update_status(
+            user_id=user_id,
+            recommendation_ids=recommendation_ids,
+            status=status,
+            analyst_notes=analyst_notes,
+        )

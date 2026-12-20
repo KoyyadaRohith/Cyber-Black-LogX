@@ -58,7 +58,7 @@ function triggerBlobDownload(blob, filename) {
 
 function ReportsPage() {
   const { settings } = useSettings();
-  const { activeLogSetId } = useLogSet();
+  const { activeLogSetId, logSets } = useLogSet();
   const [previewReportId, setPreviewReportId] = useState(null);
 
   const [summary, setSummary] = useState(null);
@@ -83,7 +83,16 @@ function ReportsPage() {
   const [exportFormat, setExportFormat] = useState(
     () => settings?.application?.default_report_format || 'PDF'
   );
+  const [scopeLogSetId, setScopeLogSetId] = useState(() => activeLogSetId || '');
+  const [classificationFilter, setClassificationFilter] = useState('ALL');
+  const [severityFilter, setSeverityFilter] = useState('ALL');
+  const [detectionStatusFilter, setDetectionStatusFilter] = useState('ALL');
+  const [incidentStatusFilter, setIncidentStatusFilter] = useState('ALL');
   const [formError, setFormError] = useState('');
+
+  useEffect(() => {
+    setScopeLogSetId(activeLogSetId || '');
+  }, [activeLogSetId]);
 
   useEffect(() => {
     if (settings?.application?.default_report_range) {
@@ -183,7 +192,11 @@ function ReportsPage() {
         start_date: dateRange === 'custom' ? startDate : undefined,
         end_date: dateRange === 'custom' ? endDate : undefined,
         export_format: exportFormat,
-        ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+        classification: classificationFilter,
+        severity: severityFilter,
+        detection_status: detectionStatusFilter,
+        incident_status: incidentStatusFilter,
+        ...(scopeLogSetId ? { log_set_id: scopeLogSetId } : {}),
       });
       await Promise.all([loadSummary(), loadReports()]);
       setStatusMessage('Security report generated successfully.');
@@ -305,31 +318,6 @@ function ReportsPage() {
               Last updated at {lastUpdated}
             </div>
           ) : null}
-        </div>
-
-        <div className="d-flex align-items-center gap-2">
-          <button
-            type="button"
-            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1 rounded-3"
-            onClick={() => {
-              loadSummary();
-              loadReports();
-            }}
-            disabled={loadingSummary || loadingReports}
-          >
-            <RefreshCw size={14} />
-            <span>Refresh</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-primary d-inline-flex align-items-center gap-2 rounded-3 cbl-log-upload-btn"
-            onClick={handleGenerate}
-            disabled={generating}
-          >
-            <FileSpreadsheet size={15} />
-            <span>{generating ? 'Generating...' : 'Generate Report'}</span>
-          </button>
         </div>
       </div>
 
@@ -485,30 +473,65 @@ function ReportsPage() {
               {generating ? 'Generating...' : 'Generate & Preview'}
             </button>
           </div>
+
+          <div className="col-12 col-md-4 col-lg-3">
+            <label htmlFor="rpt-logset" className="form-label small fw-semibold">
+              Log Set Scope
+            </label>
+            <select
+              id="rpt-logset"
+              className="form-select form-select-sm"
+              value={scopeLogSetId}
+              onChange={(e) => setScopeLogSetId(e.target.value)}
+            >
+              <option value="">All Log Sets</option>
+              {(logSets || []).map((ls) => (
+                <option key={ls.id} value={ls.id}>
+                  {ls.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="col-6 col-md-3 col-lg-2">
+            <label htmlFor="rpt-cls" className="form-label small fw-semibold">
+              Classification
+            </label>
+            <select
+              id="rpt-cls"
+              className="form-select form-select-sm"
+              value={classificationFilter}
+              onChange={(e) => setClassificationFilter(e.target.value)}
+            >
+              <option value="ALL">All Events</option>
+              <option value="SUSPICIOUS">Suspicious</option>
+              <option value="NORMAL">Normal / Baseline</option>
+            </select>
+          </div>
+
+          <div className="col-6 col-md-3 col-lg-2">
+            <label htmlFor="rpt-sev" className="form-label small fw-semibold">
+              Severity
+            </label>
+            <select
+              id="rpt-sev"
+              className="form-select form-select-sm"
+              value={severityFilter}
+              onChange={(e) => setSeverityFilter(e.target.value)}
+            >
+              <option value="ALL">All Severities</option>
+              <option value="CRITICAL">Critical</option>
+              <option value="HIGH">High</option>
+              <option value="MEDIUM">Medium</option>
+              <option value="LOW">Low</option>
+            </select>
+          </div>
         </form>
       </div>
 
       <div className="cbl-dash-card">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
           <h2 className="cbl-dash-card-title">Recent Reports</h2>
-
-          <select
-            className="form-select form-select-sm"
-            style={{ width: 'auto' }}
-            value={typeFilter}
-            onChange={(e) => {
-              setTypeFilter(e.target.value);
-              setPage(0);
-            }}
-            aria-label="Filter recent reports by type"
-          >
-            <option value="ALL">All Report Types</option>
-            {REPORT_TYPE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
         </div>
 
         {loadingReports ? (

@@ -31,10 +31,12 @@ import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
   bulkRecommendationActionApi,
+  fetchGroupedRecommendationsApi,
   fetchRecommendationsApi,
   fetchRecommendationsDistributionApi,
   fetchRecommendationsSummaryApi,
   generateRecommendationsApi,
+  updateGroupedRecommendationStatusApi,
 } from '../services/api';
 
 const PRIORITY_COLORS = {
@@ -79,7 +81,12 @@ function RecommendationsPage() {
   const [summary, setSummary] = useState(null);
   const [distribution, setDistribution] = useState([]);
   const [recommendations, setRecommendations] = useState([]);
+  const [workflowSteps, setWorkflowSteps] = useState([]);
   const [totalRecommendations, setTotalRecommendations] = useState(0);
+  const [takeActionOpen, setTakeActionOpen] = useState(false);
+  const [actionStatus, setActionStatus] = useState('COMPLETED');
+  const [actionNote, setActionNote] = useState('');
+  const [savingAction, setSavingAction] = useState(false);
   const [lastUpdated, setLastUpdated] = useState('');
 
   const [loadingOverview, setLoadingOverview] = useState(true);
@@ -141,7 +148,7 @@ function RecommendationsPage() {
     try {
       const data = await fetchRecommendationsApi(
         {
-          search: debouncedSearch,
+          q: debouncedSearch,
           priority: priorityFilter,
           status: statusFilter,
           sort_by: sortBy,
@@ -258,8 +265,10 @@ function RecommendationsPage() {
   const summaryCards = [
     {
       label: 'Total Recommendations',
-      value: Number(summary?.total_recommendations || 0).toLocaleString(),
-      sub: 'Actionable remediation guidance',
+      value: Number(
+        summary?.total_log_sets ?? summary?.total_recommendations ?? 0
+      ).toLocaleString(),
+      sub: 'Log Sets with remediation guidance',
       icon: Lightbulb,
       tone: 'is-purple',
     },
@@ -279,8 +288,10 @@ function RecommendationsPage() {
     },
     {
       label: 'Pending Actions',
-      value: Number(summary?.pending_actions || 0).toLocaleString(),
-      sub: 'Pending or In Progress',
+      value: Number(
+        summary?.pending_log_sets ?? summary?.pending_actions ?? 0
+      ).toLocaleString(),
+      sub: 'Log Sets Pending or In Progress',
       icon: Clock,
       tone: 'is-emerald',
     },
@@ -299,31 +310,6 @@ function RecommendationsPage() {
               Last updated at {lastUpdated}
             </div>
           ) : null}
-        </div>
-
-        <div className="d-flex align-items-center gap-2">
-          <button
-            type="button"
-            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1 rounded-3"
-            onClick={() => {
-              loadOverview();
-              loadRecommendations();
-            }}
-            disabled={loadingOverview || loadingList}
-          >
-            <RefreshCw size={14} />
-            <span>Refresh</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-primary d-inline-flex align-items-center gap-2 rounded-3 cbl-log-upload-btn"
-            onClick={handleGenerate}
-            disabled={generating}
-          >
-            <Sparkles size={15} />
-            <span>{generating ? 'Generating...' : 'Generate Recommendations'}</span>
-          </button>
         </div>
       </div>
 
@@ -420,15 +406,6 @@ function RecommendationsPage() {
             { key: 'high', label: 'High Priority', render: (r) => Number(r.recommendations?.high || 0).toLocaleString() },
             { key: 'medium', label: 'Medium Priority', render: (r) => Number(r.recommendations?.medium || 0).toLocaleString() },
             { key: 'low', label: 'Low Priority', render: (r) => Number(r.recommendations?.low || 0).toLocaleString() },
-            {
-              key: 'pending',
-              label: 'Pending',
-              render: (r) => (
-                <span className="fw-semibold text-primary">
-                  {Number(r.recommendations?.pending || 0).toLocaleString()}
-                </span>
-              ),
-            },
           ]}
           rows={logSetList.rows}
           total={logSetList.total}
@@ -460,7 +437,7 @@ function RecommendationsPage() {
       ) : (
       <div className="cbl-dash-card">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-          <div className="d-flex align-items-center gap-2">
+          <div className="d-flex flex-wrap align-items-center gap-2">
             <button
               type="button"
               className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
@@ -473,25 +450,123 @@ function RecommendationsPage() {
               <ArrowLeft size={14} />
               <span>Back to Log Sets</span>
             </button>
-            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name} — Recommendations</h2>
+            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name}</h2>
+            <span className="badge bg-light text-secondary border">
+              {totalRecommendations} recommendation(s)
+            </span>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-sm btn-primary fw-semibold text-nowrap"
+            disabled={recommendations.length === 0}
+            onClick={() => setTakeActionOpen((v) => !v)}
+          >
+            {takeActionOpen ? 'Close Action' : 'Take Action →'}
+          </button>
+        </div>
+
+        {takeActionOpen ? (
+          <div className="mb-3 p-3 rounded-4 border bg-light d-flex flex-wrap align-items-end gap-2">
+            <div>
+              <label className="form-label small fw-semibold mb-1">Action Status</label>
+              <select
+                className="form-select form-select-sm"
+                value={actionStatus}
+                onChange={(e) => setActionStatus(e.target.value)}
+              >
+                <option value="COMPLETED">Mark Completed</option>
+                <option value="IN_PROGRESS">Mark In Progress</option>
+                <option value="DISMISSED">Dismiss</option>
+              </select>
+            </div>
+            <div className="flex-grow-1" style={{ minWidth: '220px' }}>
+              <label className="form-label small fw-semibold mb-1">
+                Analyst Note (Optional)
+              </label>
+              <input
+                type="text"
+                className="form-control form-control-sm"
+                placeholder="Document remediation or review note..."
+                value={actionNote}
+                onChange={(e) => setActionNote(e.target.value)}
+              />
+            </div>
+            <div className="d-flex gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary fw-semibold"
+                disabled={savingAction}
+                onClick={async () => {
+                  if (!inspectedLogSet?.id || savingAction) return;
+                  setSavingAction(true);
+                  setErrorMessage('');
+                  try {
+                    const allRes = await fetchRecommendationsApi({
+                      log_set_id: inspectedLogSet.id,
+                      limit: 1000,
+                      offset: 0,
+                    });
+                    const ids = (allRes?.recommendations || recommendations)
+                      .map((r) => r.id)
+                      .filter(Boolean);
+                    if (ids.length > 0) {
+                      const res = await bulkRecommendationActionApi({
+                        recommendation_ids: ids,
+                        status: actionStatus,
+                        analyst_notes: actionNote.trim() || undefined,
+                      });
+                      setBulkResult(res);
+                    }
+                    setTakeActionOpen(false);
+                    setActionNote('');
+                    await Promise.all([
+                      loadOverview(),
+                      loadRecommendations(),
+                      logSetList.refresh?.(),
+                    ]);
+                  } catch (err) {
+                    setErrorMessage(
+                      err?.response?.data?.message ||
+                        err?.message ||
+                        'Failed to apply recommendation action.'
+                    );
+                  } finally {
+                    setSavingAction(false);
+                  }
+                }}
+              >
+                {savingAction ? 'Applying...' : 'Apply to Log Set'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary"
+                disabled={savingAction}
+                onClick={() => setTakeActionOpen(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+          <div className="cbl-log-filter-search" style={{ minWidth: '220px' }}>
+            <Search size={14} className="cbl-log-filter-icon" />
+            <input
+              type="search"
+              className="form-control form-control-sm ps-4"
+              placeholder="Search title, event, IP..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(0);
+              }}
+              aria-label="Search recommendations"
+            />
           </div>
 
           <div className="d-flex flex-wrap align-items-center gap-2">
-            <div className="cbl-log-filter-search" style={{ minWidth: '210px' }}>
-              <Search size={14} className="cbl-log-filter-icon" />
-              <input
-                type="search"
-                className="form-control form-control-sm ps-4"
-                placeholder="Search title, event, IP..."
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setPage(0);
-                }}
-                aria-label="Search recommendations"
-              />
-            </div>
-
             <select
               className="form-select form-select-sm"
               style={{ width: 'auto' }}
@@ -543,6 +618,16 @@ function RecommendationsPage() {
               <option value="created_at:desc">Newest First</option>
               <option value="created_at:asc">Oldest First</option>
             </select>
+
+            <button
+              type="button"
+              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+              onClick={() => loadRecommendations()}
+              disabled={loadingList}
+            >
+              <RefreshCw size={14} />
+              <span>Refresh</span>
+            </button>
           </div>
         </div>
 
@@ -631,51 +716,30 @@ function RecommendationsPage() {
               <table className="cbl-dash-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 36 }}>
-                      <input
-                        type="checkbox"
-                        className="form-check-input"
-                        aria-label="Select all recommendations on page"
-                        checked={allPageSelected}
-                        onChange={toggleSelectAllPage}
-                      />
-                    </th>
                     <th>ID</th>
                     <th>Recommendation Title</th>
                     <th>Related Event</th>
                     <th>Priority</th>
                     <th>Category</th>
                     <th>Created</th>
-                    <th>Status</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {recommendations.map((item) => {
                     const rowId = item.id || item.recommendation_id;
-                    const isSelected = selectedIds.includes(rowId);
                     return (
                     <tr
                       key={rowId}
                       style={{ cursor: 'pointer' }}
-                      onClick={() => setSelectedRecId(rowId)}
+                      onClick={() => setSelectedRecId(item.id)}
                     >
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          className="form-check-input"
-                          aria-label={`Select recommendation ${item.recommendation_id || rowId}`}
-                          checked={isSelected}
-                          onChange={() => toggleRowSelection(rowId)}
-                        />
-                      </td>
                       <td className="small text-secondary text-nowrap">
-                        {item.recommendation_id}
+                        {item.recommendation_id || item.id}
                       </td>
                       <td className="fw-semibold">{item.title}</td>
-                      <td className="small">
-                        {item.related_event}
-                        {item.source_ip ? ` (${item.source_ip})` : ''}
+                      <td className="small text-secondary">
+                        {item.related_event || '—'}
                       </td>
                       <td>
                         <span
@@ -691,30 +755,15 @@ function RecommendationsPage() {
                         {formatCreatedDate(item.created_at)}
                       </td>
                       <td>
-                        <span
-                          className={`cbl-log-status-pill ${getStatusBadgeClass(
-                            item.status
-                          )}`}
-                        >
-                          {item.status_label}
-                        </span>
-                      </td>
-                      <td>
                         <button
                           type="button"
-                          className="btn btn-sm btn-link p-0 text-decoration-none fw-semibold text-nowrap"
+                          className="btn btn-link btn-sm p-0 text-primary fw-semibold text-decoration-none"
                           onClick={(e) => {
                             e.stopPropagation();
-                            const targetJobId = item.analysis_job_id;
-                            const targetLogSetId = item.log_set_id || inspectedLogSet?.id || activeLogSetId;
-                            const params = new URLSearchParams();
-                            if (targetJobId) params.set('job_id', targetJobId);
-                            if (targetLogSetId) params.set('log_set_id', targetLogSetId);
-                            const qs = params.toString();
-                            navigate(qs ? `/log-analysis?${qs}` : '/log-analysis');
+                            setSelectedRecId(item.id);
                           }}
                         >
-                          Take Action →
+                          View
                         </button>
                       </td>
                     </tr>

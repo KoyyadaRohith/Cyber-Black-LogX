@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
   FileSpreadsheet,
   FileText,
+  Play,
   RefreshCw,
   Search,
   Trash2,
@@ -21,10 +22,11 @@ import {
   fetchLogJobsApi,
   fetchSampleLogsApi,
   finalizeLogSetApi,
+  runThreatDetectionApi,
   uploadLogFileApi,
 } from '../services/api';
 
-const ALLOWED_EXTENSIONS = ['.log', '.csv', '.txt'];
+const ALLOWED_EXTENSIONS = ['.log', '.csv'];
 const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024;
 
 function formatBytes(bytes) {
@@ -49,8 +51,9 @@ function formatProcessedAt(iso) {
 function getStatusBadgeClass(statusLabel) {
   const norm = String(statusLabel || '').toLowerCase();
   if (norm === 'completed') return 'is-completed';
-  if (norm === 'failed') return 'is-failed';
-  if (norm === 'processing') return 'is-processing';
+  if (norm.includes('warning')) return 'is-medium';
+  if (norm === 'failed' || norm.includes('partial')) return 'is-failed';
+  if (norm === 'processing' || norm === 'queued') return 'is-processing';
   return 'is-uploaded';
 }
 
@@ -59,7 +62,7 @@ function validateClientFile(file) {
   const lowerName = (file.name || '').toLowerCase();
   const hasValidExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
   if (!hasValidExt) {
-    return 'Unsupported file format. Please select a .log, .csv, or .txt file.';
+    return 'Unsupported file format. Please select a .log or .csv file.';
   }
   if (file.size === 0) {
     return 'Selected file is empty.';
@@ -72,6 +75,7 @@ function validateClientFile(file) {
 
 function LogAnalysisPage() {
   const fileInputRef = useRef(null);
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [selectedFiles, setSelectedFiles] = useState([]);
@@ -99,6 +103,8 @@ function LogAnalysisPage() {
   const [page, setPage] = useState(0);
   const [activeJobId, setActiveJobId] = useState(() => searchParams.get('job_id') || null);
   const [deletingJobId, setDeletingJobId] = useState('');
+  const [runningDetection, setRunningDetection] = useState(false);
+  const [detectionFeedback, setDetectionFeedback] = useState(null);
 
   useEffect(() => {
     const paramJobId = searchParams.get('job_id');
@@ -152,6 +158,19 @@ function LogAnalysisPage() {
     loadJobs(controller.signal);
     return () => controller.abort();
   }, [loadJobs]);
+
+  useEffect(() => {
+    const hasActiveJob = jobs.some((j) => {
+      const s = String(j?.analysis_status || '').toUpperCase();
+      return s === 'QUEUED' || s === 'RUNNING' || s === 'PROCESSING';
+    });
+    if (!hasActiveJob) return undefined;
+    const timerId = setInterval(() => {
+      loadJobs();
+      refreshLogSets?.();
+    }, 2500);
+    return () => clearInterval(timerId);
+  }, [jobs, loadJobs, refreshLogSets]);
 
   const handleDeleteJob = async (e, job) => {
     e.stopPropagation();
@@ -333,8 +352,9 @@ function LogAnalysisPage() {
           await refreshLogSets();
           await loadJobs();
         }
+        const firstErr = allItems.find((it) => it.status === 'failed')?.error;
         setValidationError(
-          `${failedCount} file(s) failed to process. Already-completed files are preserved — click "Retry Failed Files" to retry only the failed file(s).`
+          `${failedCount} file(s) failed to process.${firstErr ? ` (${firstErr})` : ''} Already-completed files are preserved — click "Retry Failed Files" to retry only the failed file(s).`
         );
         return;
       }
@@ -374,6 +394,39 @@ function LogAnalysisPage() {
     } finally {
       setUploading(false);
       setUploadStatusText('');
+    }
+  };
+
+  const handleRunThreatDetection = async (target = {}) => {
+    if (runningDetection) return;
+    setRunningDetection(true);
+    setValidationError('');
+    try {
+      const res = await runThreatDetectionApi({
+        ...(target.logSetId ? { log_set_id: target.logSetId } : {}),
+        ...(target.jobId ? { analysis_job_id: target.jobId } : {}),
+        include_threat_intelligence: true,
+      });
+      await refreshLogSets();
+      if (res?.status === 'NO_PROCESSED_LOGS') {
+        setValidationError(
+          res?.message || 'No processed logs available. Upload and process logs first.'
+        );
+        return;
+      }
+      const params = new URLSearchParams();
+      if (target.logSetId) params.set('log_set_id', target.logSetId);
+      if (target.logSetName) params.set('log_set_name', target.logSetName);
+      const qs = params.toString();
+      navigate(qs ? `/threat-detection?${qs}` : '/threat-detection');
+    } catch (err) {
+      setValidationError(
+        err?.response?.data?.detail ||
+          err?.message ||
+          'Threat Detection run failed.'
+      );
+    } finally {
+      setRunningDetection(false);
     }
   };
 
@@ -433,16 +486,6 @@ function LogAnalysisPage() {
             <FileSpreadsheet size={16} />
             <span>{loadingSample ? 'Loading Sample...' : 'Sample Logs'}</span>
           </button>
-
-          <button
-            type="button"
-            className="btn btn-primary d-inline-flex align-items-center gap-2 rounded-3 cbl-log-upload-btn"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-          >
-            <UploadCloud size={16} />
-            <span>Upload Logs</span>
-          </button>
         </div>
       </div>
 
@@ -450,7 +493,7 @@ function LogAnalysisPage() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".log,.csv,.txt,text/plain,text/csv"
+        accept=".log,.csv,text/csv"
         className="d-none"
         onChange={handleFileInputChange}
         aria-label="Choose security log files"
@@ -494,7 +537,7 @@ function LogAnalysisPage() {
           <div className="fw-bold fs-5 mt-3">Drag &amp; drop log files here</div>
           <div className="text-secondary small mt-1">or click to browse</div>
           <div className="text-secondary small mt-2">
-            Supports: .log, .csv, .txt (Max 100 MB)
+            Supports: .log, .csv (Max 100 MB)
           </div>
         </div>
 
@@ -638,9 +681,31 @@ function LogAnalysisPage() {
               </span>
             </div>
             <div className="d-flex flex-wrap gap-2">
-              <Link to="/threat-detection" className="btn btn-sm btn-outline-success">
-                Run Threat Detection
-              </Link>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-success d-inline-flex align-items-center gap-1"
+                disabled={runningDetection}
+                onClick={() =>
+                  handleRunThreatDetection({
+                    logSetId:
+                      uploadResult.batchSummary?.log_set_id ||
+                      uploadResult.job?.log_set_id ||
+                      activeLogSetId,
+                    logSetName:
+                      uploadResult.log_set?.name ||
+                      uploadResult.job?.dataset_name ||
+                      '',
+                    jobId: uploadResult.batchSummary?.files_count > 1 ? null : uploadResult.job?.id,
+                  })
+                }
+              >
+                <Play size={14} />
+                <span>
+                  {runningDetection
+                    ? 'Running Detection & Intelligence...'
+                    : 'Run Threat Detection & Intelligence'}
+                </span>
+              </button>
               <button
                 type="button"
                 className="btn btn-sm btn-success"
@@ -733,7 +798,7 @@ function LogAnalysisPage() {
           <div className="text-center py-4 text-secondary">
             <p className="mb-1 fw-medium">No processed log files found.</p>
             <p className="small mb-0">
-              Upload a `.log`, `.csv`, or `.txt` file above or load Sample Logs to run an analysis.
+              Upload a `.log` or `.csv` file above or load Sample Logs to run an analysis.
             </p>
           </div>
         ) : (

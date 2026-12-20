@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -63,20 +64,76 @@ class BaseThreatIntelProvider:
 
     def _in_cooldown(self) -> bool:
         with self._lock:
-            return time.monotonic() < self._cooldown_until
+            if time.monotonic() < self._cooldown_until:
+                return True
+        try:
+            from database.supabase_client import get_supabase_client
+
+            client = get_supabase_client()
+            if client is not None and self._http_client is None:
+                resp = (
+                    client.table("ti_provider_state")
+                    .select("cooldown_until")
+                    .eq("provider_name", self.provider_name)
+                    .limit(1)
+                    .execute()
+                )
+                rows = getattr(resp, "data", None) or []
+                if rows and rows[0].get("cooldown_until"):
+                    dt = datetime.fromisoformat(str(rows[0]["cooldown_until"]).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt > datetime.now(timezone.utc):
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _persist_cooldown_state(self, cooldown_seconds: float, consecutive_failures: int) -> None:
+        if self._http_client is not None:
+            return
+        try:
+            from database.supabase_client import get_supabase_client
+
+            client = get_supabase_client()
+            if client is None:
+                return
+            until_iso = (
+                (datetime.now(timezone.utc) + timedelta(seconds=cooldown_seconds)).isoformat()
+                if cooldown_seconds > 0
+                else None
+            )
+            client.table("ti_provider_state").upsert(
+                {
+                    "provider_name": self.provider_name,
+                    "cooldown_until": until_iso,
+                    "consecutive_failures": consecutive_failures,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                on_conflict="provider_name",
+            ).execute()
+        except Exception:
+            pass
 
     def _record_success(self) -> None:
         with self._lock:
             self._consecutive_failures = 0
             self._cooldown_until = 0.0
+        self._persist_cooldown_state(0.0, 0)
 
     def _record_failure(self, cooldown_seconds: float | None = None) -> None:
+        applied_cd = 0.0
         with self._lock:
             self._consecutive_failures += 1
+            failures = self._consecutive_failures
             if cooldown_seconds and cooldown_seconds > 0:
-                self._cooldown_until = max(self._cooldown_until, time.monotonic() + cooldown_seconds)
+                applied_cd = float(cooldown_seconds)
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + applied_cd)
             elif self._consecutive_failures >= 3:
-                self._cooldown_until = time.monotonic() + 30.0
+                applied_cd = 30.0
+                self._cooldown_until = time.monotonic() + applied_cd
+        if applied_cd > 0:
+            self._persist_cooldown_state(applied_cd, failures)
 
     def _get_json(
         self,
@@ -121,8 +178,16 @@ class BaseThreatIntelProvider:
                 status = int(resp.status_code)
                 if status == 200:
                     self._record_success()
+                    try:
+                        payload = resp.json()
+                    except ValueError as exc:
+                        raise ProviderRequestError(
+                            f"{self.provider_name} returned an invalid JSON response.",
+                            status_code=status,
+                            retryable=False,
+                        ) from exc
                     logger.info("ti_provider_request_completed provider=%s status=200", self.provider_name)
-                    return status, resp.json()
+                    return status, payload
 
                 if status in (401, 403):
                     # Never retry invalid/unauthorized API keys
@@ -145,6 +210,10 @@ class BaseThreatIntelProvider:
                         retry_after = min(float(retry_after_raw), 60.0) if retry_after_raw else 30.0
                     except (TypeError, ValueError):
                         retry_after = 30.0
+                    if retry_after <= 2.0 and attempt < self.max_retries:
+                        logger.warning("ti_provider_rate_limit_retry provider=%s retry_after=%s", self.provider_name, retry_after)
+                        time.sleep(max(0.1, retry_after))
+                        continue
                     self._record_failure(cooldown_seconds=retry_after)
                     logger.warning("ti_provider_rate_limit provider=%s retry_after=%s", self.provider_name, retry_after)
                     raise ProviderRequestError(

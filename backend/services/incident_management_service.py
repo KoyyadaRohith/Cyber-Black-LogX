@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 from services.auth_service import ConflictError
 from services.risk_assessment_service import _build_risk_factors, _build_risk_explanation
 from services.threat_detection.risk_assessor import RiskAssessmentEngine
@@ -80,10 +80,10 @@ class IncidentManagementService:
         dict[tuple[str, str], dict[str, Any]],
     ]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
+        incidents = fetch_all_user_rows(self.repo, "incidents", user_id, filters=flt)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        parsed_rows = fetch_all_user_rows(self.repo, "parsed_log_records", user_id, filters=flt)
 
         alerts_by_id = {str(a["id"]): a for a in alerts if a.get("id")}
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}

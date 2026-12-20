@@ -1,689 +1,1152 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
-  Eye,
-  Globe,
   RefreshCw,
   Search,
   Shield,
   ShieldAlert,
 } from 'lucide-react';
 import LogSetListTable from '../components/common/LogSetListTable';
-import { useLogSet } from '../context/LogSetContext';
 import { useSettings } from '../context/SettingsContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
-import { useLogSetOverview } from '../hooks/useLogSetOverview';
 import {
-  fetchThreatIntelDetailsApi,
-  fetchThreatIntelHistoryApi,
+  fetchLogSetThreatIndicatorsApi,
+  fetchThreatIntelLogSetsApi,
   fetchThreatIntelSummaryApi,
   lookupThreatIntelIpApi,
   refreshThreatIntelLookupApi,
 } from '../services/api';
 
+function formatVirusTotalSummary(lookup) {
+  const vt = lookup?.providers?.virustotal;
+  if (!vt || String(vt.status || '').toUpperCase() !== 'COMPLETED') {
+    return 'N/A';
+  }
+  const pct = lookup?.vt_detection_pct;
+  const ratio = lookup?.vt_detection_ratio;
+  if (pct !== null && pct !== undefined && ratio) {
+    return `${pct}% (${ratio})`;
+  }
+  if (pct !== null && pct !== undefined) {
+    return `${pct}%`;
+  }
+  return 'N/A';
+}
+
+function formatAbuseConfidenceSummary(lookup) {
+  const ab = lookup?.providers?.abuseipdb;
+  if (!ab || String(ab.status || '').toUpperCase() !== 'COMPLETED') {
+    return 'N/A';
+  }
+  const score =
+    lookup?.ab_confidence_score !== null && lookup?.ab_confidence_score !== undefined
+      ? lookup.ab_confidence_score
+      : ab.abuse_confidence_score;
+  if (typeof score === 'number') {
+    return `${score}%`;
+  }
+  return 'N/A';
+}
+
+function getOverallVerdict(lookup) {
+  if (!lookup) return 'Unknown';
+  if (lookup.overall_verdict) return lookup.overall_verdict;
+  const status = String(lookup.lookup_status || '').toUpperCase();
+  if (
+    status === 'SKIPPED_PRIVATE_IP' ||
+    status === 'SKIPPED_RESERVED_IP' ||
+    status === 'SKIPPED_QUOTA' ||
+    status === 'FAILED' ||
+    status === 'UNAVAILABLE'
+  ) {
+    return 'Unknown';
+  }
+  const raw = String(
+    lookup.combined_assessment?.verdict || lookup.verdict || ''
+  ).toUpperCase();
+  if (raw === 'HIGHLY SUSPICIOUS') return 'Malicious';
+  if (raw === 'SUSPICIOUS') return 'Suspicious';
+  if (raw === 'LOW RISK INDICATORS' || raw === 'NO KNOWN MALICIOUS INDICATORS') {
+    return 'Low Risk';
+  }
+  return 'Unknown';
+}
+
+function getOverallRiskLevel(lookup, verdict) {
+  if (lookup?.overall_risk_level) return lookup.overall_risk_level;
+  if (verdict === 'Malicious') return 'High';
+  if (verdict === 'Suspicious') return 'Medium';
+  if (verdict === 'Low Risk') return 'Low';
+  return 'Unknown';
+}
+
+function getIpStatusLabel(ind) {
+  const lookup = ind?.lookup;
+  if (!lookup) {
+    if (ind?.indicator_scope === 'INTERNAL') return 'Internal Network';
+    if (ind?.indicator_scope === 'RESERVED') return 'Reserved/Test IP';
+    return 'Pending';
+  }
+  const s = String(lookup.lookup_status || '').toUpperCase();
+  if (s === 'COMPLETED') return 'Completed';
+  if (s === 'PARTIAL') return 'Partial';
+  if (s === 'SKIPPED_PRIVATE_IP') return 'Internal Network';
+  if (s === 'SKIPPED_RESERVED_IP') return 'Reserved/Test IP';
+  if (s === 'SKIPPED_QUOTA') return 'Deferred (Quota)';
+  if (s === 'FAILED' || s === 'UNAVAILABLE') return 'Unavailable';
+  return lookup.display_status || 'Pending';
+}
+
+function getIpStatusKey(ind) {
+  if (!ind?.lookup) {
+    if (ind?.indicator_scope === 'INTERNAL') return 'SKIPPED_PRIVATE_IP';
+    if (ind?.indicator_scope === 'RESERVED') return 'SKIPPED_RESERVED_IP';
+    return 'PENDING';
+  }
+  return String(ind.lookup.lookup_status || 'PENDING').toUpperCase();
+}
+
+function getLogSetStatusPillClass(status) {
+  const s = String(status || '').toUpperCase();
+  if (s === 'COMPLETED') return 'cbl-log-status-pill is-completed';
+  if (s.includes('WARNING') || s === 'PARTIAL' || s === 'SKIPPED_QUOTA') {
+    return 'cbl-log-status-pill is-medium';
+  }
+  if (s === 'FAILED' || s === 'UNAVAILABLE') return 'cbl-log-status-pill is-failed';
+  if (s === 'PROCESSING' || s === 'PENDING') return 'cbl-log-status-pill is-processing';
+  return 'cbl-log-status-pill is-uploaded';
+}
+
+function getSubtleVerdictPillClass(verdict) {
+  if (verdict === 'Malicious') return 'cbl-td-status-pill is-suspicious';
+  if (verdict === 'Suspicious') return 'cbl-dash-severity-pill is-medium';
+  if (verdict === 'Low Risk') return 'cbl-log-status-pill is-completed';
+  return 'cbl-log-status-pill is-uploaded';
+}
+
 function getVerdictBadgeClass(verdict) {
-  const v = String(verdict || '').toUpperCase();
-  if (v === 'HIGHLY SUSPICIOUS') return 'badge bg-danger';
-  if (v === 'SUSPICIOUS') return 'badge bg-warning text-dark';
-  if (v === 'LOW RISK INDICATORS') return 'badge bg-info text-dark';
-  if (v === 'NO KNOWN MALICIOUS INDICATORS') return 'badge bg-success';
+  if (verdict === 'Malicious') return 'badge bg-danger';
+  if (verdict === 'Suspicious') return 'badge bg-warning text-dark';
+  if (verdict === 'Low Risk') return 'badge bg-success';
   return 'badge bg-secondary';
 }
 
-function getStatusBadgeClass(status) {
+function getProviderStatusBadgeClass(status) {
   const s = String(status || '').toUpperCase();
-  if (s === 'COMPLETED') return 'badge bg-success-subtle text-success border border-success-subtle';
-  if (s === 'PARTIAL') return 'badge bg-warning-subtle text-warning-emphasis border border-warning-subtle';
-  if (s.startsWith('SKIPPED')) return 'badge bg-secondary-subtle text-secondary border border-secondary-subtle';
-  if (s === 'FAILED' || s === 'RATE_LIMITED') return 'badge bg-danger-subtle text-danger border border-danger-subtle';
-  return 'badge bg-light text-dark border';
+  if (s === 'COMPLETED') {
+    return 'badge bg-success-subtle text-success border border-success-subtle';
+  }
+  if (s === 'PARTIAL' || s === 'SKIPPED_QUOTA' || s === 'PENDING' || s === 'PROCESSING') {
+    return 'badge bg-warning-subtle text-warning-emphasis border border-warning-subtle';
+  }
+  if (s === 'FAILED' || s === 'RATE_LIMITED' || s === 'UNAVAILABLE') {
+    return 'badge bg-danger-subtle text-danger border border-danger-subtle';
+  }
+  return 'badge bg-light text-secondary border';
+}
+
+function buildShortExplanation(indicator, lookup, verdict) {
+  if (!lookup) {
+    if (indicator?.indicator_scope === 'INTERNAL') {
+      return 'Internal/private IP address excluded from external threat intelligence queries.';
+    }
+    if (indicator?.indicator_scope === 'RESERVED') {
+      return 'Reserved/documentation IP address excluded from external threat intelligence queries.';
+    }
+    return 'No threat intelligence lookup has been completed for this IP address yet.';
+  }
+  const status = String(lookup.lookup_status || '').toUpperCase();
+  if (status === 'SKIPPED_PRIVATE_IP') {
+    return 'Private/internal network address; excluded from external public provider queries.';
+  }
+  if (status === 'SKIPPED_RESERVED_IP') {
+    return 'Special-purpose reserved IP range; excluded from external public provider queries.';
+  }
+  if (status === 'SKIPPED_QUOTA') {
+    return 'Deferred due to provider rate limits/quota; verdict remains Unknown until queried.';
+  }
+  if (verdict === 'Malicious') {
+    return 'High-confidence malicious indicators reported by external threat intelligence providers.';
+  }
+  if (verdict === 'Suspicious') {
+    return 'Suspicious activity or moderate abuse reports observed across external threat intelligence providers.';
+  }
+  if (verdict === 'Low Risk') {
+    return 'No high-risk malicious detections reported by available external threat intelligence providers.';
+  }
+  return 'External provider data is unavailable or insufficient to establish a threat verdict.';
 }
 
 function ThreatIntelligencePage() {
-  const { formatDateTime } = useSettings();
-
-  const [summary, setSummary] = useState(null);
-  const [history, setHistory] = useState([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [selectedLookup, setSelectedLookup] = useState(null);
-
-  const { settings } = useSettings();
-  const { activeLogSetId } = useLogSet();
-  const [inspectedLogSet, setInspectedLogSet] = useState(null);
-  const [ipInput, setIpInput] = useState('');
-  const [search, setSearch] = useState('');
-  const debouncedSearch = useDebouncedValue(search, 280);
-  const [verdictFilter, setVerdictFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [page, setPage] = useState(0);
+  const { formatDateTime, settings } = useSettings();
   const pageSize = Number(settings?.application?.table_page_size || 25);
-  const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
-  const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
-  const [loadingOverview, setLoadingOverview] = useState(true);
-  const [investigating, setInvestigating] = useState(false);
+  // Page 1: Log Sets state
+  const [summary, setSummary] = useState(null);
+  const [logSets, setLogSets] = useState([]);
+  const [totalLogSets, setTotalLogSets] = useState(0);
+  const [loadingLogSets, setLoadingLogSets] = useState(true);
+  const [logSetsError, setLogSetsError] = useState('');
+  const [lsSearch, setLsSearch] = useState('');
+  const debouncedLsSearch = useDebouncedValue(lsSearch, 250);
+  const [lsStatusFilter, setLsStatusFilter] = useState('ALL');
+  const [lsSortOrder, setLsSortOrder] = useState('newest');
+  const [lsPage, setLsPage] = useState(0);
+
+  // Page 2: Selected Log Set -> Unique IPs state
+  const [selectedLogSet, setSelectedLogSet] = useState(null);
+  const [indicators, setIndicators] = useState([]);
+  const [loadingIndicators, setLoadingIndicators] = useState(false);
+  const [indicatorsError, setIndicatorsError] = useState('');
+  const [ipSearch, setIpSearch] = useState('');
+  const debouncedIpSearch = useDebouncedValue(ipSearch, 250);
+  const [ipStatusFilter, setIpStatusFilter] = useState('ALL');
+  const [verdictFilter, setVerdictFilter] = useState('ALL');
+  const [ipSortOrder, setIpSortOrder] = useState('default');
+  const [ipPage, setIpPage] = useState(0);
+
+  // Page 3: Individual IP Details state
+  const [selectedIpIndex, setSelectedIpIndex] = useState(null);
+  const [queryingIp, setQueryingIp] = useState(false);
   const [refreshingId, setRefreshingId] = useState('');
-  const [errorMessage, setErrorMessage] = useState('');
-  const [formError, setFormError] = useState('');
+  const [actionError, setActionError] = useState('');
 
-  const loadSummary = useCallback(async () => {
-    try {
-      const sumRes = await fetchThreatIntelSummaryApi(scopedLogSetId);
-      setSummary(sumRes);
-    } catch {
-      // History call surfaces backend connectivity errors
-    }
-  }, [scopedLogSetId]);
-
-  const loadHistory = useCallback(async (signal) => {
-    if (!inspectedLogSet?.id) {
-      setLoadingOverview(false);
-      return;
-    }
-    setLoadingOverview(true);
-    setErrorMessage('');
-    try {
-      const histRes = await fetchThreatIntelHistoryApi(
-        {
-          search: debouncedSearch,
-          verdict: verdictFilter,
-          status: statusFilter,
-          limit: pageSize,
-          offset: page * pageSize,
-          log_set_id: inspectedLogSet.id,
-        },
-        { signal }
-      );
-      setHistory(histRes?.lookups || []);
-      setTotalCount(histRes?.count ?? 0);
-    } catch (err) {
-      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
-      setErrorMessage(
-        err?.response?.data?.detail ||
+  const loadLogSets = useCallback(
+    async (signal) => {
+      setLoadingLogSets(true);
+      setLogSetsError('');
+      try {
+        const res = await fetchThreatIntelLogSetsApi(
+          {
+            search: debouncedLsSearch,
+            status: lsStatusFilter,
+            sort: lsSortOrder,
+            limit: pageSize,
+            offset: lsPage * pageSize,
+          },
+          { signal }
+        );
+        setLogSets(res?.log_sets || []);
+        setTotalLogSets(Number(res?.total || 0));
+      } catch (err) {
+        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
+        setLogSetsError(
           err?.response?.data?.message ||
-          err?.message ||
-          'Unable to load Threat Intelligence data.'
-      );
-    } finally {
-      setLoadingOverview(false);
-    }
-  }, [debouncedSearch, verdictFilter, statusFilter, page, pageSize, inspectedLogSet?.id]);
-
-  const loadData = useCallback(async () => {
-    await Promise.all([loadSummary(), loadHistory()]);
-  }, [loadSummary, loadHistory]);
-
-  useEffect(() => {
-    loadSummary();
-  }, [loadSummary]);
+            err?.message ||
+            'Unable to load analysed Log Sets.'
+        );
+      } finally {
+        setLoadingLogSets(false);
+      }
+    },
+    [debouncedLsSearch, lsStatusFilter, lsSortOrder, pageSize, lsPage]
+  );
 
   useEffect(() => {
     const controller = new AbortController();
-    loadHistory(controller.signal);
+    loadLogSets(controller.signal);
     return () => controller.abort();
-  }, [loadHistory]);
+  }, [loadLogSets]);
 
-  const handleInvestigate = async (e) => {
-    e.preventDefault();
-    const trimmed = ipInput.trim();
-    if (!trimmed) {
-      setFormError('Please enter an IPv4 or IPv6 address to investigate.');
+  useEffect(() => {
+    fetchThreatIntelSummaryApi(selectedLogSet?.id || null)
+      .then((res) => setSummary(res))
+      .catch(() => {});
+  }, [selectedLogSet?.id, indicators.length]);
+
+  const loadIndicators = useCallback(async () => {
+    if (!selectedLogSet?.id) {
+      setIndicators([]);
       return;
     }
-    setFormError('');
-    setErrorMessage('');
-    setInvestigating(true);
+    setLoadingIndicators(true);
+    setIndicatorsError('');
     try {
-      const res = await lookupThreatIntelIpApi(trimmed, 'manual');
-      if (res?.lookup) {
-        setSelectedLookup(res.lookup);
-      }
-      await loadData();
+      const res = await fetchLogSetThreatIndicatorsApi(selectedLogSet.id);
+      setIndicators(res?.indicators || []);
     } catch (err) {
-      setFormError(
+      setIndicatorsError(
         err?.response?.data?.message ||
           err?.message ||
-          'Unable to investigate this IP address.'
+          'Unable to load IP intelligence for this Log Set.'
       );
     } finally {
-      setInvestigating(false);
+      setLoadingIndicators(false);
     }
-  };
+  }, [selectedLogSet?.id]);
 
-  const handleViewDetails = async (lookupId) => {
-    setErrorMessage('');
-    try {
-      const res = await fetchThreatIntelDetailsApi(lookupId);
-      if (res?.lookup) {
-        setSelectedLookup(res.lookup);
-      }
-    } catch (err) {
-      setErrorMessage(
-        err?.response?.data?.message || err?.message || 'Unable to load lookup details.'
+  useEffect(() => {
+    loadIndicators();
+  }, [loadIndicators]);
+
+  const filteredIndicators = useMemo(() => {
+    const q = debouncedIpSearch.trim().toLowerCase();
+    const list = indicators.filter((ind) => {
+      const verdict = getOverallVerdict(ind.lookup);
+      const statusKey = getIpStatusKey(ind);
+      if (ipStatusFilter !== 'ALL' && statusKey !== ipStatusFilter) return false;
+      if (verdictFilter !== 'ALL' && verdict !== verdictFilter) return false;
+      if (!q) return true;
+      return (
+        String(ind.ip_address || '').toLowerCase().includes(q) ||
+        verdict.toLowerCase().includes(q) ||
+        getIpStatusLabel(ind).toLowerCase().includes(q)
+      );
+    });
+    if (ipSortOrder === 'vt_desc') {
+      return [...list].sort(
+        (a, b) =>
+          Number(b.lookup?.vt_detection_pct ?? -1) - Number(a.lookup?.vt_detection_pct ?? -1)
       );
     }
+    if (ipSortOrder === 'ab_desc') {
+      return [...list].sort(
+        (a, b) =>
+          Number(b.lookup?.ab_confidence_score ?? -1) -
+          Number(a.lookup?.ab_confidence_score ?? -1)
+      );
+    }
+    if (ipSortOrder === 'ip_asc') {
+      return [...list].sort((a, b) =>
+        String(a.ip_address || '').localeCompare(String(b.ip_address || ''))
+      );
+    }
+    return list;
+  }, [indicators, debouncedIpSearch, ipStatusFilter, verdictFilter, ipSortOrder]);
+
+  const pagedIndicators = useMemo(
+    () => filteredIndicators.slice(ipPage * pageSize, (ipPage + 1) * pageSize),
+    [filteredIndicators, ipPage, pageSize]
+  );
+  const totalIpPages = Math.max(1, Math.ceil(filteredIndicators.length / pageSize));
+
+  const selectedIndicator =
+    selectedIpIndex !== null && filteredIndicators[selectedIpIndex]
+      ? filteredIndicators[selectedIpIndex]
+      : null;
+
+  const selectedLookup = selectedIndicator?.lookup || null;
+  const vt = selectedLookup?.providers?.virustotal || {};
+  const ab = selectedLookup?.providers?.abuseipdb || {};
+  const combined = selectedLookup?.combined_assessment || {};
+  const overallVerdict = getOverallVerdict(selectedLookup);
+  const overallRisk = getOverallRiskLevel(selectedLookup, overallVerdict);
+  const vtSummaryText = formatVirusTotalSummary(selectedLookup);
+  const abSummaryText = formatAbuseConfidenceSummary(selectedLookup);
+
+  const indicatorStats = useMemo(() => {
+    let malicious = 0;
+    let suspicious = 0;
+    let lowRisk = 0;
+    let unknown = 0;
+    for (const ind of indicators) {
+      const v = getOverallVerdict(ind.lookup);
+      if (v === 'Malicious') malicious += 1;
+      else if (v === 'Suspicious') suspicious += 1;
+      else if (v === 'Low Risk') lowRisk += 1;
+      else unknown += 1;
+    }
+    return { total: indicators.length, malicious, suspicious, lowRisk, unknown };
+  }, [indicators]);
+
+  const totalUniqueIpsAcrossSets = useMemo(
+    () => logSets.reduce((acc, ls) => acc + Number(ls.unique_ip_count || 0), 0),
+    [logSets]
+  );
+
+  const handleInspectLogSet = (row) => {
+    setSelectedLogSet(row);
+    setSelectedIpIndex(null);
+    setIpSearch('');
+    setIpStatusFilter('ALL');
+    setVerdictFilter('ALL');
+    setIpSortOrder('default');
+    setIpPage(0);
+    setActionError('');
   };
 
-  const handleRefreshLookup = async (lookupId) => {
-    setRefreshingId(lookupId);
-    setFormError('');
-    setErrorMessage('');
+  const handleViewIp = (ind) => {
+    const idx = filteredIndicators.findIndex((item) => item.ip_address === ind.ip_address);
+    setSelectedIpIndex(idx >= 0 ? idx : 0);
+    setActionError('');
+  };
+
+  const handleMoveIp = (delta) => {
+    if (selectedIpIndex === null) return;
+    const nextIdx = selectedIpIndex + delta;
+    if (nextIdx >= 0 && nextIdx < filteredIndicators.length) {
+      setSelectedIpIndex(nextIdx);
+      setActionError('');
+    }
+  };
+
+  const handleQueryPublicIp = async () => {
+    if (!selectedIndicator?.ip_address || queryingIp) return;
+    setQueryingIp(true);
+    setActionError('');
     try {
-      const res = await refreshThreatIntelLookupApi(lookupId);
-      if (res?.lookup) {
-        setSelectedLookup(res.lookup);
-      }
-      await loadData();
+      await lookupThreatIntelIpApi(
+        selectedIndicator.ip_address,
+        'manual',
+        selectedLogSet?.id || null
+      );
+      await loadIndicators();
     } catch (err) {
-      setFormError(
+      setActionError(
         err?.response?.data?.message ||
           err?.message ||
-          'Unable to refresh lookup right now.'
+          'Threat Intelligence lookup failed.'
+      );
+    } finally {
+      setQueryingIp(false);
+    }
+  };
+
+  const handleRefreshIp = async () => {
+    if (!selectedLookup?.id || refreshingId) return;
+    setRefreshingId(selectedLookup.id);
+    setActionError('');
+    try {
+      await refreshThreatIntelLookupApi(selectedLookup.id);
+      await loadIndicators();
+    } catch (err) {
+      setActionError(
+        err?.response?.data?.message ||
+          err?.message ||
+          'Unable to refresh Threat Intelligence.'
       );
     } finally {
       setRefreshingId('');
     }
   };
 
-  const vt = selectedLookup?.providers?.virustotal || {};
-  const ab = selectedLookup?.providers?.abuseipdb || {};
-  const combined = selectedLookup?.combined_assessment || {};
-
   return (
-    <div className="cbl-dash-page">
+    <div className="cbl-ti-page">
       <div className="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
         <div>
-          <h1 className="h4 fw-bold mb-1">Threat Intelligence</h1>
-          <p className="text-secondary small mb-0">
-            Enrich suspicious public IP indicators using VirusTotal v3 and AbuseIPDB v2.
-            Private, loopback, and reserved IPs are never sent externally.
+          <h1 className="cbl-dash-welcome-title mb-1">Threat Intelligence</h1>
+          <p className="cbl-dash-welcome-sub mb-0">
+            Inspect analysed Log Sets, review unique IP intelligence, and examine VirusTotal and
+            AbuseIPDB evidence.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-2"
-          onClick={loadData}
-          disabled={loadingOverview}
-        >
-          <RefreshCw size={14} />
-          Refresh
-        </button>
       </div>
 
-      {errorMessage ? (
-        <div className="alert alert-danger d-flex justify-content-between align-items-center gap-2 py-2 px-3 small mb-4">
-          <div className="d-flex align-items-center gap-2">
-            <AlertCircle size={16} />
-            <span>{errorMessage}</span>
+      {/* Overview KPI Cards (shown on Page 1 & Page 2) */}
+      {!selectedIndicator ? (
+        !selectedLogSet ? (
+          <div className="row g-3 mb-4">
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Analysed Log Sets</div>
+                <div className="h4 fw-bold mb-0">{Number(totalLogSets || 0).toLocaleString()}</div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Unique IP Addresses</div>
+                <div className="h4 fw-bold text-primary mb-0">
+                  {totalUniqueIpsAcrossSets.toLocaleString()}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Malicious / Suspicious IPs</div>
+                <div className="h4 fw-bold text-danger mb-0">
+                  {summary
+                    ? (
+                        Number(summary.highly_suspicious_count || 0) +
+                        Number(summary.suspicious_count || 0)
+                      ).toLocaleString()
+                    : '—'}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Provider Integrations</div>
+                <div className="d-flex flex-wrap gap-2 mt-1">
+                  <span
+                    className={`badge ${
+                      !summary
+                        ? 'bg-secondary'
+                        : summary.providers?.virustotal_configured
+                          ? 'bg-success'
+                          : 'bg-secondary'
+                    }`}
+                  >
+                    VirusTotal{' '}
+                    {!summary
+                      ? 'Unavailable'
+                      : summary.providers?.virustotal_configured
+                        ? 'Ready'
+                        : 'Not Configured'}
+                  </span>
+                  <span
+                    className={`badge ${
+                      !summary
+                        ? 'bg-secondary'
+                        : summary.providers?.abuseipdb_configured
+                          ? 'bg-success'
+                          : 'bg-secondary'
+                    }`}
+                  >
+                    AbuseIPDB{' '}
+                    {!summary
+                      ? 'Unavailable'
+                      : summary.providers?.abuseipdb_configured
+                        ? 'Ready'
+                        : 'Not Configured'}
+                  </span>
+                </div>
+              </div>
+            </div>
           </div>
-          <button type="button" className="btn btn-sm btn-outline-danger" onClick={loadData}>
-            Retry
-          </button>
-        </div>
+        ) : (
+          <div className="row g-3 mb-4">
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Unique IP Addresses</div>
+                <div className="h4 fw-bold mb-0">{indicatorStats.total.toLocaleString()}</div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Malicious IPs</div>
+                <div className="h4 fw-bold text-danger mb-0">
+                  {indicatorStats.malicious.toLocaleString()}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Low Risk IPs</div>
+                <div className="h4 fw-bold text-success mb-0">
+                  {indicatorStats.lowRisk.toLocaleString()}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-xl-3">
+              <div className="cbl-dash-card h-100">
+                <div className="small text-secondary mb-1">Suspicious / Unknown</div>
+                <div className="h4 fw-bold text-warning-emphasis mb-0">
+                  {(indicatorStats.suspicious + indicatorStats.unknown).toLocaleString()}
+                </div>
+              </div>
+            </div>
+          </div>
+        )
       ) : null}
 
-      {/* Overview KPIs */}
-      <div className="row g-3 mb-4">
-        <div className="col-6 col-xl-3">
-          <div className="cbl-dash-card h-100">
-            <div className="small text-secondary mb-1">Total IP Lookups</div>
-            <div className="h4 fw-bold mb-0">
-              {summary ? Number(summary.total_lookups || 0).toLocaleString() : '—'}
-            </div>
-          </div>
-        </div>
-        <div className="col-6 col-xl-3">
-          <div className="cbl-dash-card h-100">
-            <div className="small text-secondary mb-1">Highly Suspicious</div>
-            <div className="h4 fw-bold text-danger mb-0">
-              {summary ? Number(summary.highly_suspicious_count || 0).toLocaleString() : '—'}
-            </div>
-          </div>
-        </div>
-        <div className="col-6 col-xl-3">
-          <div className="cbl-dash-card h-100">
-            <div className="small text-secondary mb-1">Suspicious Indicators</div>
-            <div className="h4 fw-bold text-warning-emphasis mb-0">
-              {summary ? Number(summary.suspicious_count || 0).toLocaleString() : '—'}
-            </div>
-          </div>
-        </div>
-        <div className="col-6 col-xl-3">
-          <div className="cbl-dash-card h-100">
-            <div className="small text-secondary mb-1">Provider Integrations</div>
-            <div className="d-flex flex-wrap gap-2 mt-1">
-              <span
-                className={`badge ${
-                  !summary
-                    ? 'bg-secondary'
-                    : summary.providers?.virustotal_configured
-                      ? 'bg-success'
-                      : 'bg-secondary'
-                }`}
-              >
-                VirusTotal{' '}
-                {!summary
-                  ? 'Unavailable'
-                  : summary.providers?.virustotal_configured
-                    ? 'Ready'
-                    : 'Not Configured'}
-              </span>
-              <span
-                className={`badge ${
-                  !summary
-                    ? 'bg-secondary'
-                    : summary.providers?.abuseipdb_configured
-                      ? 'bg-success'
-                      : 'bg-secondary'
-                }`}
-              >
-                AbuseIPDB{' '}
-                {!summary
-                  ? 'Unavailable'
-                  : summary.providers?.abuseipdb_configured
-                    ? 'Ready'
-                    : 'Not Configured'}
-              </span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Manual Investigation Form */}
-      <div className="cbl-dash-card mb-4">
-        <h2 className="h6 fw-bold mb-2 d-flex align-items-center gap-2">
-          <Globe size={17} className="text-primary" />
-          Manual IP Reputation Investigation
-        </h2>
-        <p className="text-secondary small mb-3">
-          Enter a public IPv4 or IPv6 address to query VirusTotal and AbuseIPDB (cached results are
-          reused until expiry).
-        </p>
-
-        <form onSubmit={handleInvestigate} className="row g-2 align-items-center">
-          <div className="col-12 col-md-8 col-lg-6">
-            <input
-              type="text"
-              className="form-control"
-              placeholder="e.g. 8.8.8.8 or 2001:4860:4860::8888"
-              value={ipInput}
-              onChange={(e) => {
-                setIpInput(e.target.value);
-                setFormError('');
-              }}
-              aria-label="IP address to investigate"
-            />
-          </div>
-          <div className="col-12 col-md-auto">
-            <button
-              type="submit"
-              className="btn btn-primary d-inline-flex align-items-center gap-2"
-              disabled={investigating}
-            >
-              <Search size={15} />
-              {investigating ? 'Investigating...' : 'Investigate'}
-            </button>
-          </div>
-        </form>
-
-        {formError ? (
-          <div className="alert alert-warning py-2 px-3 small mt-3 mb-0">{formError}</div>
-        ) : null}
-      </div>
-
-      {/* Selected Investigation Results */}
-      {selectedLookup ? (
-        <div className="cbl-dash-card mb-4">
-          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 pb-2 border-bottom">
-            <div className="d-flex flex-wrap align-items-center gap-2">
-              <h2 className="h5 fw-bold mb-0">{selectedLookup.ip_address}</h2>
-              <span className={getVerdictBadgeClass(combined.verdict)}>
-                {combined.verdict || 'INSUFFICIENT DATA'}
-              </span>
-              <span className={getStatusBadgeClass(selectedLookup.lookup_status)}>
-                {selectedLookup.lookup_status}
-              </span>
-              {selectedLookup.cached ? (
-                <span className="badge bg-info-subtle text-info-emphasis">Cached</span>
-              ) : null}
-            </div>
-
-            <div className="d-flex align-items-center gap-2">
-              <span className="small text-secondary d-inline-flex align-items-center gap-1">
-                <Clock size={14} />
-                {formatDateTime(selectedLookup.queried_at)}
-              </span>
-              {selectedLookup.id ? (
-                <button
-                  type="button"
-                  className="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1"
-                  onClick={() => handleRefreshLookup(selectedLookup.id)}
-                  disabled={refreshingId === selectedLookup.id}
-                >
-                  <RefreshCw size={13} />
-                  {refreshingId === selectedLookup.id ? 'Refreshing...' : 'Refresh'}
-                </button>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="row g-3 mb-3">
-            {/* VirusTotal Card */}
-            <div className="col-12 col-lg-6">
-              <div className="p-3 rounded-3 border h-100">
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <span className="fw-bold d-inline-flex align-items-center gap-2">
-                    <ShieldAlert size={16} className="text-primary" />
-                    VirusTotal v3
-                  </span>
-                  <span className={getStatusBadgeClass(vt.status)}>{vt.status || 'UNAVAILABLE'}</span>
-                </div>
-                {vt.error ? <div className="small text-danger mb-2">{vt.error}</div> : null}
-                <div className="row g-2 small">
-                  <div className="col-6">Malicious Engines: <strong>{vt.malicious ?? 'N/A'}</strong></div>
-                  <div className="col-6">Suspicious Engines: <strong>{vt.suspicious ?? 'N/A'}</strong></div>
-                  <div className="col-6">Harmless Engines: <strong>{vt.harmless ?? 'N/A'}</strong></div>
-                  <div className="col-6">Reputation: <strong>{vt.reputation ?? 'N/A'}</strong></div>
-                  <div className="col-6">Country: <strong>{vt.country || 'N/A'}</strong></div>
-                  <div className="col-6">ASN: <strong>{vt.asn || 'N/A'}</strong></div>
-                  <div className="col-12">AS Owner: <strong>{vt.as_owner || 'N/A'}</strong></div>
-                </div>
-              </div>
-            </div>
-
-            {/* AbuseIPDB Card */}
-            <div className="col-12 col-lg-6">
-              <div className="p-3 rounded-3 border h-100">
-                <div className="d-flex justify-content-between align-items-center mb-2">
-                  <span className="fw-bold d-inline-flex align-items-center gap-2">
-                    <Shield size={16} className="text-primary" />
-                    AbuseIPDB v2
-                  </span>
-                  <span className={getStatusBadgeClass(ab.status)}>{ab.status || 'UNAVAILABLE'}</span>
-                </div>
-                {ab.error ? <div className="small text-danger mb-2">{ab.error}</div> : null}
-                <div className="row g-2 small">
-                  <div className="col-6">
-                    Confidence Score: <strong>{ab.abuse_confidence_score ?? 'N/A'}%</strong>
-                  </div>
-                  <div className="col-6">Total Reports: <strong>{ab.total_reports ?? 'N/A'}</strong></div>
-                  <div className="col-6">Distinct Reporters: <strong>{ab.distinct_users ?? 'N/A'}</strong></div>
-                  <div className="col-6">Country: <strong>{ab.country_code || 'N/A'}</strong></div>
-                  <div className="col-6">ISP: <strong>{ab.isp || 'N/A'}</strong></div>
-                  <div className="col-6">Domain: <strong>{ab.domain || 'N/A'}</strong></div>
-                  <div className="col-12">Usage Type: <strong>{ab.usage_type || 'N/A'}</strong></div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Combined Evidence & Limitations */}
-          <div className="row g-3 small">
-            <div className="col-12 col-md-6">
-              <div className="fw-semibold mb-1 d-flex align-items-center gap-1">
-                <CheckCircle2 size={14} className="text-success" />
-                Combined Evidence
-              </div>
-              <ul className="mb-0 ps-3 text-secondary">
-                {(combined.evidence || []).map((ev, i) => (
-                  <li key={i}>{ev}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="col-12 col-md-6">
-              <div className="fw-semibold mb-1 d-flex align-items-center gap-1">
-                <AlertTriangle size={14} className="text-warning" />
-                Limitations & Context
-              </div>
-              <ul className="mb-0 ps-3 text-secondary">
-                {(combined.limitations || []).map((lim, i) => (
-                  <li key={i}>{lim}</li>
-                ))}
-              </ul>
-              {(selectedLookup.related_alert_ids?.length > 0 ||
-                selectedLookup.related_incident_ids?.length > 0) ? (
-                <div className="mt-2">
-                  Linked:{' '}
-                  {selectedLookup.related_alert_ids?.length > 0 ? (
-                    <Link to="/threat-detection" className="me-2">
-                      {selectedLookup.related_alert_ids.length} Alert(s)
-                    </Link>
-                  ) : null}
-                  {selectedLookup.related_incident_ids?.length > 0 ? (
-                    <Link to="/incidents">
-                      {selectedLookup.related_incident_ids.length} Incident(s)
-                    </Link>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* Investigation History */}
-      {!inspectedLogSet ? (
+      {/* Page 1: Log Sets Table */}
+      {!selectedLogSet ? (
         <LogSetListTable
-          title="Threat Intelligence Log Sets"
+          title={`Analysed Log Sets (${totalLogSets})`}
           columns={[
             { key: 'name', label: 'Log Set Name', className: 'fw-semibold' },
             {
-              key: 'total_indicators',
-              label: 'Total Indicators',
-              render: (r) => Number(r.threat_intelligence?.total_indicators || 0).toLocaleString(),
+              key: 'total_logs',
+              label: 'Total Logs',
+              render: (r) => Number(r.total_logs || 0).toLocaleString(),
             },
             {
-              key: 'malicious',
-              label: 'Malicious',
+              key: 'suspicious_logs',
+              label: 'Suspicious Logs',
               render: (r) => (
                 <span className="fw-semibold text-danger">
-                  {Number(r.threat_intelligence?.malicious || 0).toLocaleString()}
+                  {Number(r.suspicious_logs || 0).toLocaleString()}
                 </span>
               ),
             },
             {
-              key: 'suspicious',
-              label: 'Suspicious',
-              render: (r) => Number(r.threat_intelligence?.suspicious || 0).toLocaleString(),
+              key: 'unique_ip_count',
+              label: 'IP Addresses',
+              render: (r) => Number(r.unique_ip_count || 0).toLocaleString(),
             },
             {
-              key: 'clean',
-              label: 'Clean',
-              render: (r) => Number(r.threat_intelligence?.clean || 0).toLocaleString(),
-            },
-            {
-              key: 'sources',
-              label: 'Sources',
-              render: (r) => r.threat_intelligence?.sources || '—',
-            },
-            {
-              key: 'last_checked',
-              label: 'Last Checked',
-              render: (r) =>
-                r.threat_intelligence?.last_checked
-                  ? formatDateTime(r.threat_intelligence.last_checked)
-                  : '—',
+              key: 'status',
+              label: 'Status',
+              render: (r) => (
+                <span className={getLogSetStatusPillClass(r.status)}>
+                  {String(r.status || 'COMPLETED').toUpperCase() === 'COMPLETED_WITH_WARNINGS'
+                    ? 'Completed with Warnings'
+                    : 'Completed'}
+                </span>
+              ),
             },
           ]}
-          rows={logSetList.rows}
-          total={logSetList.total}
-          loading={logSetList.loading}
-          error={logSetList.error}
-          search={logSetList.search}
-          onSearchChange={logSetList.setSearch}
-          statusFilter={logSetList.statusFilter}
+          rows={logSets}
+          total={totalLogSets}
+          loading={loadingLogSets}
+          error={logSetsError}
+          search={lsSearch}
+          onSearchChange={(val) => {
+            setLsSearch(val);
+            setLsPage(0);
+          }}
+          statusFilter={lsStatusFilter}
           statusOptions={[
             { value: 'ALL', label: 'All Statuses' },
             { value: 'COMPLETED', label: 'Completed' },
-            { value: 'PROCESSING', label: 'Processing' },
+            { value: 'COMPLETED_WITH_WARNINGS', label: 'Completed with Warnings' },
           ]}
-          onStatusChange={logSetList.setStatusFilter}
-          sortOrder={logSetList.sortOrder}
-          onSortChange={logSetList.setSortOrder}
-          onRefresh={logSetList.refresh}
-          page={logSetList.page}
-          pageSize={pageSize}
-          onPageChange={logSetList.setPage}
-          onViewDetails={(row) => {
-            setInspectedLogSet(row);
-            setPage(0);
+          onStatusChange={(val) => {
+            setLsStatusFilter(val);
+            setLsPage(0);
           }}
-          emptyTitle="No Log Sets found for Threat Intelligence."
-          emptySubtitle="Upload security logs in Log Analysis to enrich indicators for a Log Set."
+          sortOrder={lsSortOrder}
+          onSortChange={(val) => {
+            setLsSortOrder(val);
+            setLsPage(0);
+          }}
+          onRefresh={() => loadLogSets()}
+          page={lsPage}
+          pageSize={pageSize}
+          onPageChange={setLsPage}
+          onViewDetails={handleInspectLogSet}
+          actionLabel="Inspect"
+          emptyTitle="No analysed Log Sets found."
+          emptySubtitle="Upload and complete log analysis in Log Analysis to inspect IP intelligence."
         />
-      ) : (
-      <div className="cbl-dash-card">
-        <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 pb-2 border-bottom">
-          <div className="d-flex align-items-center gap-2">
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-              onClick={() => {
-                setInspectedLogSet(null);
-                setPage(0);
-              }}
-            >
-              <ArrowLeft size={14} />
-              <span>Back to Log Sets</span>
-            </button>
-            <h2 className="h6 fw-bold mb-0">{inspectedLogSet.name} — Indicators ({totalCount})</h2>
-          </div>
-          <div className="d-flex flex-wrap gap-2">
-            <input
-              type="search"
-              className="form-control form-control-sm"
-              style={{ width: 200 }}
-              placeholder="Filter IP or verdict..."
-              value={search}
-              onChange={(e) => {
-                setPage(0);
-                setSearch(e.target.value);
-              }}
-            />
-            <select
-              className="form-select form-select-sm"
-              style={{ width: 190 }}
-              value={verdictFilter}
-              onChange={(e) => {
-                setPage(0);
-                setVerdictFilter(e.target.value);
-              }}
-            >
-              <option value="ALL">All Verdicts</option>
-              <option value="HIGHLY SUSPICIOUS">Highly Suspicious</option>
-              <option value="SUSPICIOUS">Suspicious</option>
-              <option value="LOW RISK INDICATORS">Low Risk Indicators</option>
-              <option value="NO KNOWN MALICIOUS INDICATORS">No Known Malicious</option>
-              <option value="PARTIAL INTELLIGENCE">Partial Intelligence</option>
-              <option value="INSUFFICIENT DATA">Insufficient Data</option>
-            </select>
-            <select
-              className="form-select form-select-sm"
-              style={{ width: 160 }}
-              value={statusFilter}
-              onChange={(e) => {
-                setPage(0);
-                setStatusFilter(e.target.value);
-              }}
-            >
-              <option value="ALL">All Statuses</option>
-              <option value="COMPLETED">Completed</option>
-              <option value="PARTIAL">Partial</option>
-              <option value="SKIPPED_PRIVATE_IP">Skipped Private IP</option>
-              <option value="SKIPPED_RESERVED_IP">Skipped Reserved IP</option>
-              <option value="SKIPPED_QUOTA">Skipped Quota</option>
-              <option value="FAILED">Failed</option>
-            </select>
-          </div>
-        </div>
-
-        {loadingOverview ? (
-          <div className="cbl-dash-skeleton" style={{ height: '160px' }} />
-        ) : history.length === 0 ? (
-          <div className="text-secondary small py-4 text-center">
-            No Threat Intelligence lookups recorded yet. Enter a public IP above to start an
-            investigation.
-          </div>
-        ) : (
-          <>
-            <div className="table-responsive">
-              <table className="table table-hover align-middle small mb-0 cbl-dash-table">
-                <thead>
-                  <tr>
-                    <th>IP Address</th>
-                    <th>Verdict</th>
-                    <th>Status</th>
-                    <th>Type</th>
-                    <th>Queried At</th>
-                    <th className="text-end">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {history.map((item) => (
-                    <tr key={item.id}>
-                      <td className="fw-semibold">{item.ip_address}</td>
-                      <td>
-                        <span className={getVerdictBadgeClass(item.combined_assessment?.verdict)}>
-                          {item.combined_assessment?.verdict || 'INSUFFICIENT DATA'}
-                        </span>
-                      </td>
-                      <td>
-                        <span className={getStatusBadgeClass(item.lookup_status)}>
-                          {item.lookup_status}
-                        </span>
-                      </td>
-                      <td className="text-capitalize">{item.investigation_type}</td>
-                      <td>{formatDateTime(item.queried_at)}</td>
-                      <td className="text-end">
-                        <button
-                          type="button"
-                          className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
-                          onClick={() => handleViewDetails(item.id)}
-                        >
-                          <Eye size={13} />
-                          Details
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+      ) : selectedIndicator ? (
+        /* Page 3: Individual IP – Detailed Intelligence View */
+        <div className="d-flex flex-column gap-4">
+          {/* Section C: Navigation */}
+          <div className="d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                onClick={() => {
+                  setSelectedIpIndex(null);
+                  setActionError('');
+                }}
+              >
+                <ArrowLeft size={14} />
+                Back to {selectedLogSet.name}
+              </button>
             </div>
 
-            {totalCount > pageSize ? (
-              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-3 pt-2 border-top small">
-                <span className="text-secondary">
-                  Page {page + 1} of {Math.max(1, Math.ceil(totalCount / pageSize))} ({totalCount}{' '}
-                  total)
+            <div className="d-flex align-items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                disabled={selectedIpIndex <= 0}
+                onClick={() => handleMoveIp(-1)}
+              >
+                <ChevronLeft size={14} />
+                Previous IP
+              </button>
+              <span className="small text-secondary fw-semibold">
+                IP {selectedIpIndex + 1} of {filteredIndicators.length}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                disabled={selectedIpIndex >= filteredIndicators.length - 1}
+                onClick={() => handleMoveIp(1)}
+              >
+                Next IP
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+
+          {actionError ? (
+            <div className="alert alert-danger d-flex align-items-center gap-2 rounded-3 mb-0 small">
+              <AlertCircle size={16} />
+              <span>{actionError}</span>
+            </div>
+          ) : null}
+
+          {/* Section A: Full-Width Overall Threat Intelligence Result Card */}
+          <div className="cbl-dash-card">
+            <div className="d-flex flex-wrap justify-content-between align-items-start gap-3 pb-3 mb-3 border-bottom">
+              <div>
+                <div className="small text-secondary fw-semibold text-uppercase mb-1">
+                  Overall Threat Intelligence Result
+                </div>
+                <div className="d-flex flex-wrap align-items-center gap-2">
+                  <h2 className="h4 fw-bold mb-0">{selectedIndicator.ip_address}</h2>
+                  <span className={getVerdictBadgeClass(overallVerdict)}>{overallVerdict}</span>
+                  <span className="badge bg-light text-dark border">
+                    Risk Level: {overallRisk}
+                  </span>
+                </div>
+                <p className="text-secondary small mt-2 mb-0">
+                  {buildShortExplanation(selectedIndicator, selectedLookup, overallVerdict)}
+                </p>
+              </div>
+
+              <div className="d-flex flex-wrap align-items-center gap-2">
+                {!selectedLookup && selectedIndicator.is_public ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={queryingIp}
+                    onClick={handleQueryPublicIp}
+                  >
+                    {queryingIp ? 'Querying Providers...' : 'Query Providers'}
+                  </button>
+                ) : null}
+                {selectedLookup?.id ? (
+                  <button
+                    type="button"
+                    className="btn btn-outline-primary btn-sm d-inline-flex align-items-center gap-1"
+                    disabled={refreshingId === selectedLookup.id}
+                    onClick={handleRefreshIp}
+                  >
+                    <RefreshCw size={13} />
+                    {refreshingId === selectedLookup.id ? 'Refreshing...' : 'Refresh'}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="row g-3 mb-3">
+              <div className="col-12 col-sm-6 col-md-4">
+                <div className="p-3 rounded-3 bg-light border h-100">
+                  <div className="small text-secondary fw-semibold">VirusTotal Detection</div>
+                  <div className="h5 fw-bold mb-0 mt-1">{vtSummaryText}</div>
+                </div>
+              </div>
+              <div className="col-12 col-sm-6 col-md-4">
+                <div className="p-3 rounded-3 bg-light border h-100">
+                  <div className="small text-secondary fw-semibold">AbuseIPDB Confidence</div>
+                  <div className="h5 fw-bold mb-0 mt-1">{abSummaryText}</div>
+                </div>
+              </div>
+              <div className="col-12 col-md-4">
+                <div className="p-3 rounded-3 bg-light border h-100">
+                  <div className="small text-secondary fw-semibold">Log Set Occurrences</div>
+                  <div className="h5 fw-bold mb-0 mt-1">
+                    {Number(selectedIndicator.occurrence_count || 0).toLocaleString()} event(s)
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="small">
+              <div className="fw-semibold mb-1 d-flex align-items-center gap-1">
+                <CheckCircle2 size={14} className="text-primary" />
+                Supporting Evidence
+              </div>
+              {combined.evidence?.length ? (
+                <ul className="mb-0 ps-3 text-secondary">
+                  {combined.evidence.map((ev, i) => (
+                    <li key={i}>{ev}</li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-secondary">
+                  {buildShortExplanation(selectedIndicator, selectedLookup, overallVerdict)}
+                </div>
+              )}
+              {selectedLookup?.queried_at ? (
+                <div className="text-secondary mt-2 d-flex align-items-center gap-1">
+                  <Clock size={13} />
+                  <span>Last Queried: {formatDateTime(selectedLookup.queried_at)}</span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Section B: Two Equal Side-by-Side Provider Cards */}
+          <div className="row g-3">
+            {/* Left Card – VirusTotal */}
+            <div className="col-12 col-lg-6">
+              <div className="cbl-dash-card h-100">
+                <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
+                  <div>
+                    <div className="fw-bold d-inline-flex align-items-center gap-2">
+                      <ShieldAlert size={17} className="text-primary" />
+                      <span>VirusTotal</span>
+                    </div>
+                    <div className="small text-secondary">VirusTotal v3 IP Intelligence</div>
+                  </div>
+                  <span className={getProviderStatusBadgeClass(vt.status)}>
+                    {vt.status || (selectedLookup ? 'UNAVAILABLE' : 'PENDING')}
+                  </span>
+                </div>
+
+                {vt.error ? (
+                  <div className="alert alert-warning py-2 px-3 small mb-3">{vt.error}</div>
+                ) : null}
+
+                <div className="row g-3 small">
+                  <div className="col-6">
+                    <div className="text-secondary">Malicious Detection %</div>
+                    <div className="fw-bold">
+                      {selectedLookup?.vt_detection_pct !== null &&
+                      selectedLookup?.vt_detection_pct !== undefined
+                        ? `${selectedLookup.vt_detection_pct}%`
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Detection Ratio</div>
+                    <div className="fw-bold">
+                      {selectedLookup?.vt_detection_ratio
+                        ? `${selectedLookup.vt_detection_ratio} engines`
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Malicious Detections</div>
+                    <div className="fw-semibold text-danger">
+                      {vt.malicious !== null && vt.malicious !== undefined ? vt.malicious : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Harmless Detections</div>
+                    <div className="fw-semibold text-success">
+                      {vt.harmless !== null && vt.harmless !== undefined ? vt.harmless : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Undetected Results</div>
+                    <div className="fw-semibold">
+                      {vt.undetected !== null && vt.undetected !== undefined
+                        ? vt.undetected
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Suspicious Detections</div>
+                    <div className="fw-semibold">
+                      {vt.suspicious !== null && vt.suspicious !== undefined
+                        ? vt.suspicious
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Last Analysis Date</div>
+                    <div className="fw-semibold">
+                      {vt.last_analysis_date ? formatDateTime(vt.last_analysis_date) : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Reputation</div>
+                    <div className="fw-semibold">
+                      {vt.reputation !== null && vt.reputation !== undefined
+                        ? vt.reputation
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Country</div>
+                    <div className="fw-semibold">{vt.country || 'N/A'}</div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">ASN</div>
+                    <div className="fw-semibold">{vt.asn || 'N/A'}</div>
+                  </div>
+                  <div className="col-12">
+                    <div className="text-secondary">AS Owner / Network</div>
+                    <div className="fw-semibold">
+                      {[vt.as_owner, vt.network].filter(Boolean).join(' • ') || 'N/A'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Card – AbuseIPDB */}
+            <div className="col-12 col-lg-6">
+              <div className="cbl-dash-card h-100">
+                <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
+                  <div>
+                    <div className="fw-bold d-inline-flex align-items-center gap-2">
+                      <Shield size={17} className="text-primary" />
+                      <span>AbuseIPDB</span>
+                    </div>
+                    <div className="small text-secondary">AbuseIPDB v2 IP Reputation</div>
+                  </div>
+                  <span className={getProviderStatusBadgeClass(ab.status)}>
+                    {ab.status || (selectedLookup ? 'UNAVAILABLE' : 'PENDING')}
+                  </span>
+                </div>
+
+                {ab.error ? (
+                  <div className="alert alert-warning py-2 px-3 small mb-3">{ab.error}</div>
+                ) : null}
+
+                <div className="row g-3 small">
+                  <div className="col-6">
+                    <div className="text-secondary">Abuse Confidence Score</div>
+                    <div className="fw-bold">{abSummaryText}</div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Total Reports</div>
+                    <div className="fw-bold">
+                      {ab.total_reports !== null && ab.total_reports !== undefined
+                        ? ab.total_reports
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Country</div>
+                    <div className="fw-semibold">{ab.country_code || 'N/A'}</div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">ISP</div>
+                    <div className="fw-semibold">{ab.isp || 'N/A'}</div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Last Reported Date</div>
+                    <div className="fw-semibold">
+                      {ab.last_reported_at ? formatDateTime(ab.last_reported_at) : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Distinct Reporters</div>
+                    <div className="fw-semibold">
+                      {ab.distinct_users !== null && ab.distinct_users !== undefined
+                        ? ab.distinct_users
+                        : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Domain</div>
+                    <div className="fw-semibold">{ab.domain || 'N/A'}</div>
+                  </div>
+                  <div className="col-6">
+                    <div className="text-secondary">Whitelisted</div>
+                    <div className="fw-semibold">
+                      {ab.is_whitelisted === true
+                        ? 'Yes'
+                        : ab.is_whitelisted === false
+                          ? 'No'
+                          : 'N/A'}
+                    </div>
+                  </div>
+                  <div className="col-12">
+                    <div className="text-secondary">Usage Type</div>
+                    <div className="fw-semibold">{ab.usage_type || 'N/A'}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Page 2: Selected Log Set – IP Intelligence Table */
+        <div className="cbl-dash-card">
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                onClick={() => {
+                  setSelectedLogSet(null);
+                  setSelectedIpIndex(null);
+                  setIpPage(0);
+                }}
+              >
+                <ArrowLeft size={14} />
+                Back to Log Sets
+              </button>
+              <h2 className="cbl-dash-card-title mb-0">{selectedLogSet.name}</h2>
+              <span className="badge bg-light text-secondary border">
+                {filteredIndicators.length} IP(s)
+              </span>
+            </div>
+          </div>
+
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+            <div className="cbl-log-filter-search" style={{ minWidth: '220px' }}>
+              <Search size={14} className="cbl-log-filter-icon" />
+              <input
+                type="search"
+                className="form-control form-control-sm ps-4"
+                placeholder="Search IP address..."
+                value={ipSearch}
+                onChange={(e) => {
+                  setIpSearch(e.target.value);
+                  setIpPage(0);
+                }}
+                aria-label="Search IP address"
+              />
+            </div>
+
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <select
+                className="form-select form-select-sm"
+                style={{ width: 'auto' }}
+                value={ipStatusFilter}
+                onChange={(e) => {
+                  setIpStatusFilter(e.target.value);
+                  setIpPage(0);
+                }}
+                aria-label="Filter by lookup status"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="COMPLETED">Completed</option>
+                <option value="PARTIAL">Partial</option>
+                <option value="SKIPPED_PRIVATE_IP">Internal Network</option>
+                <option value="SKIPPED_RESERVED_IP">Reserved/Test IP</option>
+                <option value="SKIPPED_QUOTA">Deferred (Quota)</option>
+                <option value="FAILED">Unavailable</option>
+                <option value="PENDING">Pending</option>
+              </select>
+
+              <select
+                className="form-select form-select-sm"
+                style={{ width: 'auto' }}
+                value={verdictFilter}
+                onChange={(e) => {
+                  setVerdictFilter(e.target.value);
+                  setIpPage(0);
+                }}
+                aria-label="Filter by verdict"
+              >
+                <option value="ALL">All Verdicts</option>
+                <option value="Malicious">Malicious</option>
+                <option value="Suspicious">Suspicious</option>
+                <option value="Low Risk">Low Risk</option>
+                <option value="Unknown">Unknown</option>
+              </select>
+
+              <select
+                className="form-select form-select-sm"
+                style={{ width: 'auto' }}
+                value={ipSortOrder}
+                onChange={(e) => {
+                  setIpSortOrder(e.target.value);
+                  setIpPage(0);
+                }}
+                aria-label="Sort IP addresses"
+              >
+                <option value="default">Default Order</option>
+                <option value="vt_desc">Highest VirusTotal %</option>
+                <option value="ab_desc">Highest AbuseIPDB %</option>
+                <option value="ip_asc">IP Address (A-Z)</option>
+              </select>
+
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                onClick={loadIndicators}
+                disabled={loadingIndicators}
+              >
+                <RefreshCw size={14} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {indicatorsError ? (
+            <div className="alert alert-danger d-flex align-items-center justify-content-between rounded-3 mb-0">
+              <span>{indicatorsError}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-danger"
+                onClick={loadIndicators}
+              >
+                Retry
+              </button>
+            </div>
+          ) : loadingIndicators ? (
+            <div className="cbl-dash-skeleton" style={{ height: '220px' }} />
+          ) : pagedIndicators.length === 0 ? (
+            <div className="text-center py-4 text-secondary">
+              <p className="mb-1 fw-medium">No unique IP addresses found.</p>
+              <p className="small mb-0">
+                No IP addresses matched the current Log Set or filter criteria.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="table-responsive">
+                <table className="cbl-dash-table">
+                  <thead>
+                    <tr>
+                      <th>IP Address</th>
+                      <th>VirusTotal</th>
+                      <th>AbuseIPDB</th>
+                      <th>Overall Verdict</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedIndicators.map((ind) => {
+                      const verdict = getOverallVerdict(ind.lookup);
+                      const statusLabel = getIpStatusLabel(ind);
+                      const statusKey = getIpStatusKey(ind);
+                      return (
+                        <tr
+                          key={ind.ip_address}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => handleViewIp(ind)}
+                        >
+                          <td className="fw-semibold text-nowrap">{ind.ip_address}</td>
+                          <td className="text-nowrap">{formatVirusTotalSummary(ind.lookup)}</td>
+                          <td className="text-nowrap">
+                            {formatAbuseConfidenceSummary(ind.lookup)}
+                          </td>
+                          <td>
+                            <span className={getSubtleVerdictPillClass(verdict)}>{verdict}</span>
+                          </td>
+                          <td>
+                            <span className={getLogSetStatusPillClass(statusKey)}>
+                              {statusLabel}
+                            </span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn btn-link btn-sm p-0 text-primary fw-semibold text-decoration-none"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleViewIp(ind);
+                              }}
+                            >
+                              View Details
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="d-flex align-items-center justify-content-between mt-3 pt-2 border-top">
+                <span className="small text-secondary">
+                  Showing {pagedIndicators.length} of {filteredIndicators.length} IP address(es)
                 </span>
-                <div className="d-flex gap-2">
+                <div className="d-flex align-items-center gap-2">
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-secondary"
-                    disabled={page === 0}
-                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    disabled={ipPage === 0}
+                    onClick={() => setIpPage((p) => Math.max(0, p - 1))}
                   >
                     Previous
                   </button>
+                  <span className="small fw-semibold">
+                    Page {ipPage + 1} of {totalIpPages}
+                  </span>
                   <button
                     type="button"
                     className="btn btn-sm btn-outline-secondary"
-                    disabled={(page + 1) * pageSize >= totalCount}
-                    onClick={() => setPage((p) => p + 1)}
+                    disabled={ipPage + 1 >= totalIpPages}
+                    onClick={() => setIpPage((p) => p + 1)}
                   >
                     Next
                   </button>
                 </div>
               </div>
-            ) : null}
-          </>
-        )}
-      </div>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

@@ -216,19 +216,6 @@ function RiskAssessmentPage() {
             Evaluate detected security events, understand risk factors, and prioritize threats based on their severity.
           </p>
         </div>
-
-        <button
-          type="button"
-          className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-2 rounded-3"
-          onClick={() => {
-            loadOverview();
-            loadResults();
-          }}
-          disabled={loadingOverview || loadingResults}
-        >
-          <RefreshCw size={14} />
-          <span>Refresh</span>
-        </button>
       </div>
 
       {errorMessage ? (
@@ -449,6 +436,7 @@ function RiskAssessmentPage() {
           emptySubtitle="Upload security logs in Log Analysis to assess Log Set risk."
         />
       ) : (
+      <>
       <div className="cbl-dash-card">
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
           <div className="d-flex align-items-center gap-2">
@@ -463,7 +451,9 @@ function RiskAssessmentPage() {
               <ArrowLeft size={14} />
               <span>Back to Log Sets</span>
             </button>
-            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name} — Risk Results</h2>
+            <h3 className="cbl-dash-card-title mb-0">
+              {inspectedLogSet.name} — Event Risk Evidence
+            </h3>
           </div>
 
           <div className="d-flex flex-wrap align-items-center gap-2">
@@ -610,6 +600,7 @@ function RiskAssessmentPage() {
           </>
         )}
       </div>
+      </>
       )}
     </div>
   );

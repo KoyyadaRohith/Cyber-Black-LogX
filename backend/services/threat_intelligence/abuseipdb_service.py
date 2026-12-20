@@ -62,7 +62,11 @@ class AbuseIPDBService(BaseThreatIntelProvider):
                 base_result["status"] = "NOT_FOUND"
                 return base_result
 
-            data = (payload.get("data") or {}) if isinstance(payload, dict) else {}
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict) or data.get("abuseConfidenceScore") is None:
+                base_result["status"] = "UNAVAILABLE"
+                base_result["error"] = "AbuseIPDB returned an incomplete or unexpected response payload."
+                return base_result
             base_result.update(
                 {
                     "status": "COMPLETED",

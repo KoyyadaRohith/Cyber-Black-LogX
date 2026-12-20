@@ -151,7 +151,11 @@ class ReportService:
             "reports_generated": len(reports),
             "events_analyzed": int(threat_sum.get("total_events", 0)),
             "active_incidents": active_incidents,
-            "pending_recommendations": int(rec_sum.get("pending_actions", 0)),
+            "pending_recommendations": int(
+                rec_sum.get("pending_log_sets")
+                if rec_sum.get("pending_log_sets") is not None
+                else rec_sum.get("pending_actions", 0)
+            ),
         }
 
     def _build_report_content(
@@ -161,8 +165,35 @@ class ReportService:
         start_dt: datetime,
         end_dt: datetime,
         log_set_id: str | None = None,
+        filters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Assemble real report metrics, charts, tabular findings, and limitations."""
+        filters = filters or {}
+        cls_filter = str(filters.get("classification") or "ALL").strip().upper()
+        sev_filter = str(filters.get("severity") or "ALL").strip().upper()
+        det_status_filter = str(filters.get("detection_status") or "ALL").strip().upper()
+        if det_status_filter == "PENDING":
+            det_status_filter = "PENDING_REVIEW"
+        inc_status_filter = str(filters.get("incident_status") or "ALL").strip().upper()
+
+        def _match_threat(t: dict[str, Any]) -> bool:
+            if cls_filter == "SUSPICIOUS" and str(t.get("detection_status") or "").upper() != "SUSPICIOUS":
+                return False
+            if cls_filter in ("NORMAL", "BASELINE") and str(t.get("detection_status") or "").upper() == "SUSPICIOUS":
+                return False
+            if sev_filter != "ALL" and str(t.get("severity") or "").upper() != sev_filter:
+                return False
+            if det_status_filter != "ALL" and str(t.get("analyst_status") or "").upper() != det_status_filter:
+                return False
+            return True
+
+        def _match_incident(i: dict[str, Any]) -> bool:
+            if sev_filter != "ALL" and str(i.get("severity") or "").upper() != sev_filter:
+                return False
+            if inc_status_filter != "ALL" and str(i.get("status") or "").upper() != inc_status_filter:
+                return False
+            return True
+
         if report_type == "SECURITY_OVERVIEW":
             # Fetch each table once instead of invoking 4 module list_* methods (13 queries -> 5).
             flt = {"log_set_id": log_set_id} if log_set_id else None
@@ -186,22 +217,34 @@ class ReportService:
                 if _in_range(j.get("created_at"), start_dt, end_dt)
             ]
             threats = [
-                self.threats._serialize_detection(a, jobs_by_id, parsed_by_key)
-                for a in all_alerts
-                if _in_range(a.get("created_at") or a.get("event_timestamp"), start_dt, end_dt)
+                t
+                for t in (
+                    self.threats._serialize_detection(a, jobs_by_id, parsed_by_key)
+                    for a in all_alerts
+                    if _in_range(a.get("created_at") or a.get("event_timestamp"), start_dt, end_dt)
+                )
+                if _match_threat(t)
             ]
             recs = [
-                self.recs._serialize_recommendation(r, alerts_by_id, jobs_by_id, parsed_by_key)
-                for r in all_recs
-                if _in_range(r.get("created_at"), start_dt, end_dt)
+                r
+                for r in (
+                    self.recs._serialize_recommendation(r, alerts_by_id, jobs_by_id, parsed_by_key)
+                    for r in all_recs
+                    if _in_range(r.get("created_at"), start_dt, end_dt)
+                )
+                if (sev_filter == "ALL" or str(r.get("priority") or "").upper() == sev_filter)
             ]
             profile_names: dict[str, str | None] = {}
             incs = [
-                self.incidents._serialize_incident(
-                    i, alerts_by_id, jobs_by_id, parsed_by_key, profile_names=profile_names
+                i
+                for i in (
+                    self.incidents._serialize_incident(
+                        i, alerts_by_id, jobs_by_id, parsed_by_key, profile_names=profile_names
+                    )
+                    for i in all_incs
+                    if _in_range(i.get("created_at"), start_dt, end_dt)
                 )
-                for i in all_incs
-                if _in_range(i.get("created_at"), start_dt, end_dt)
+                if _match_incident(i)
             ]
 
             logs_processed = sum(int(j.get("records_processed") or 0) for j in jobs)
@@ -333,6 +376,7 @@ class ReportService:
                 t
                 for t in self.threats.list_results(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("results", [])
                 if _in_range(t.get("created_at") or t.get("detected_at") or t.get("timestamp"), start_dt, end_dt)
+                and _match_threat(t)
             ]
             suspicious = sum(1 for t in threats if t.get("detection_status") == "SUSPICIOUS")
             normal = sum(1 for t in threats if t.get("detection_status") == "BASELINE")
@@ -383,6 +427,7 @@ class ReportService:
                 r
                 for r in self.risks.list_results(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("results", [])
                 if _in_range(r.get("assessed_at"), start_dt, end_dt)
+                and (sev_filter == "ALL" or str(r.get("risk_level") or "").upper() == sev_filter)
             ]
             counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
             for r in risks:
@@ -479,7 +524,7 @@ class ReportService:
         incs = [
             i
             for i in self.incidents.list_incidents(user_id, limit=1000, offset=0, log_set_id=log_set_id).get("incidents", [])
-            if _in_range(i.get("created_at"), start_dt, end_dt)
+            if _in_range(i.get("created_at"), start_dt, end_dt) and _match_incident(i)
         ]
         st_counts = {"OPEN": 0, "INVESTIGATING": 0, "RESOLVED": 0, "CLOSED": 0}
         sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
@@ -543,7 +588,22 @@ class ReportService:
 
         start_dt, end_dt, preset = _resolve_date_range(filters)
         log_set_id = filters.get("log_set_id") or None
-        content = self._build_report_content(user_id, rt_norm, start_dt, end_dt, log_set_id=log_set_id)
+        content = self._build_report_content(
+            user_id,
+            rt_norm,
+            start_dt,
+            end_dt,
+            log_set_id=log_set_id,
+            filters=filters,
+        )
+        applied_filters = {
+            "log_set_id": str(log_set_id) if log_set_id else "ALL",
+            "classification": str(filters.get("classification") or "ALL").strip().upper(),
+            "severity": str(filters.get("severity") or "ALL").strip().upper(),
+            "detection_status": str(filters.get("detection_status") or "ALL").strip().upper(),
+            "incident_status": str(filters.get("incident_status") or "ALL").strip().upper(),
+        }
+        content["applied_filters"] = applied_filters
 
         ext_id = f"RPT-{uuid.uuid4().hex[:8].upper()}"
         custom_name = (filters.get("report_name") or "").strip()
@@ -564,6 +624,7 @@ class ReportService:
             "report_metadata": {
                 "type_label": VALID_REPORT_TYPES[rt_norm],
                 "record_count": len(content.get("findings_rows", [])),
+                "filters": applied_filters,
                 **({"log_set_id": str(log_set_id)} if log_set_id else {}),
             },
             "report_content": content,

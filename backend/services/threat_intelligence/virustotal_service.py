@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,6 +29,7 @@ class VirusTotalService(BaseThreatIntelProvider):
 
     provider_name = "virustotal"
     BASE_URL = "https://www.virustotal.com/api/v3/ip_addresses"
+    API_ROOT = "https://www.virustotal.com/api/v3"
 
     def __init__(
         self,
@@ -46,8 +48,13 @@ class VirusTotalService(BaseThreatIntelProvider):
         )
 
     def lookup_ip(self, ip_address: str) -> dict[str, Any]:
+        return self.lookup_indicator(ip_address, indicator_type="ip")
+
+    def lookup_indicator(self, indicator: str, indicator_type: str = "ip") -> dict[str, Any]:
+        ind_type = str(indicator_type or "ip").strip().lower()
         base_result: dict[str, Any] = {
             "status": "UNAVAILABLE",
+            "indicator_type": ind_type,
             "malicious": None,
             "suspicious": None,
             "harmless": None,
@@ -66,17 +73,36 @@ class VirusTotalService(BaseThreatIntelProvider):
             base_result["error"] = "VirusTotal API key is not configured."
             return base_result
 
+        if ind_type == "ip":
+            endpoint = f"{self.BASE_URL}/{indicator}"
+        elif ind_type == "domain":
+            endpoint = f"{self.API_ROOT}/domains/{indicator}"
+        elif ind_type == "hash":
+            endpoint = f"{self.API_ROOT}/files/{indicator}"
+        elif ind_type == "url":
+            url_id = base64.urlsafe_b64encode(str(indicator).encode("utf-8")).decode("ascii").rstrip("=")
+            endpoint = f"{self.API_ROOT}/urls/{url_id}"
+        else:
+            base_result["status"] = "FAILED"
+            base_result["error"] = f"Unsupported VirusTotal indicator type '{ind_type}'."
+            return base_result
+
         try:
             status_code, payload = self._get_json(
-                f"{self.BASE_URL}/{ip_address}",
+                endpoint,
                 headers={"x-apikey": self.api_key, "Accept": "application/json"},
             )
             if status_code == 404:
                 base_result["status"] = "NOT_FOUND"
                 return base_result
 
-            attrs = ((payload.get("data") or {}).get("attributes") or {}) if isinstance(payload, dict) else {}
-            stats = attrs.get("last_analysis_stats") or {}
+            data = payload.get("data") if isinstance(payload, dict) else None
+            attrs = data.get("attributes") if isinstance(data, dict) else None
+            stats = attrs.get("last_analysis_stats") if isinstance(attrs, dict) else None
+            if not isinstance(attrs, dict) or not isinstance(stats, dict):
+                base_result["status"] = "UNAVAILABLE"
+                base_result["error"] = "VirusTotal returned an incomplete or unexpected response payload."
+                return base_result
 
             base_result.update(
                 {
@@ -88,8 +114,8 @@ class VirusTotalService(BaseThreatIntelProvider):
                     "reputation": attrs.get("reputation"),
                     "country": attrs.get("country"),
                     "asn": attrs.get("asn"),
-                    "as_owner": attrs.get("as_owner"),
-                    "network": attrs.get("network"),
+                    "as_owner": attrs.get("as_owner") or attrs.get("registrar") or attrs.get("meaningful_name"),
+                    "network": attrs.get("network") or attrs.get("type_description"),
                     "last_analysis_date": _format_vt_timestamp(attrs.get("last_analysis_date")),
                     "error": None,
                 }

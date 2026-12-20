@@ -72,7 +72,9 @@ class SupabaseRepository:
                     raise DatabaseUnavailableError(
                         f"Database permission denied for table '{table}'. Run migration 010_role_grants_phase09.sql in Supabase SQL Editor."
                     ) from exc
-                if code == "PGRST205" or "PGRST205" in msg or "schema cache" in lowered:
+                if code == "PGRST205" or "PGRST205" in msg or (
+                    "could not find the table" in lowered and "schema cache" in lowered
+                ):
                     raise DatabaseUnavailableError(
                         f"Database table '{table}' is not initialized. Apply pending Supabase migrations."
                     ) from exc
@@ -240,6 +242,34 @@ class SupabaseRepository:
             updated_count += len(getattr(resp, "data", None) or [])
         return updated_count
 
+    def bulk_delete_for_user(
+        self,
+        table: str,
+        record_ids: list[str],
+        user_id: str,
+        id_col: str = "id",
+        user_col: str = "user_id",
+        batch_size: int = 200,
+    ) -> int:
+        """Delete multiple user-owned rows matching an ID list in chunks."""
+        if not record_ids:
+            return 0
+        deleted_count = 0
+        for idx in range(0, len(record_ids), batch_size):
+            chunk = record_ids[idx : idx + batch_size]
+            resp = self._execute(
+                lambda client, ids=chunk: (
+                    client.table(table)
+                    .delete()
+                    .in_(id_col, ids)
+                    .eq(user_col, user_id)
+                ),
+                table,
+                idempotent=True,
+            )
+            deleted_count += len(getattr(resp, "data", None) or [])
+        return deleted_count
+
     def delete_for_user(
         self,
         table: str,
@@ -260,3 +290,110 @@ class SupabaseRepository:
         )
         rows = getattr(resp, "data", None) or []
         return len(rows) > 0
+
+    def list_all_for_user(
+        self,
+        table: str,
+        user_id: str,
+        filters: dict[str, Any] | None = None,
+        order_by: str = "created_at",
+        desc: bool = True,
+        batch_size: int = 500,
+        max_rows: int = 50000,
+        user_col: str = "user_id",
+        columns: str = "*",
+    ) -> list[dict[str, Any]]:
+        """Paginate through all user-owned rows without silent 1,000-row truncation."""
+        all_rows: list[dict[str, Any]] = []
+        offset = 0
+        page_size = max(1, min(int(batch_size), 1000))
+        while len(all_rows) < max_rows:
+            chunk = self.list_for_user(
+                table,
+                user_id,
+                filters=filters,
+                order_by=order_by,
+                desc=desc,
+                limit=page_size,
+                offset=offset,
+                user_col=user_col,
+                columns=columns,
+            )
+            if not chunk:
+                break
+            all_rows.extend(chunk)
+            if len(chunk) < page_size:
+                break
+            offset += page_size
+        return all_rows[:max_rows]
+
+    def call_rpc(self, function_name: str, params: dict[str, Any]) -> Any:
+        """Invoke a PostgreSQL RPC function via Supabase PostgREST."""
+        resp = self._execute(
+            lambda client: client.rpc(function_name, params),
+            table=f"rpc:{function_name}",
+            idempotent=False,
+        )
+        return getattr(resp, "data", None)
+
+
+def fetch_all_user_rows(
+    repo: Any,
+    table: str,
+    user_id: str,
+    *,
+    filters: dict[str, Any] | None = None,
+    order_by: str = "created_at",
+    desc: bool = True,
+    batch_size: int = 500,
+    max_rows: int = 50000,
+    user_col: str = "user_id",
+    columns: str = "*",
+) -> list[dict[str, Any]]:
+    """Fetch all matching user rows, supporting both SupabaseRepository and mock InMemoryRepo."""
+    if hasattr(repo, "list_all_for_user"):
+        return repo.list_all_for_user(
+            table,
+            user_id,
+            filters=filters,
+            order_by=order_by,
+            desc=desc,
+            batch_size=batch_size,
+            max_rows=max_rows,
+            user_col=user_col,
+            columns=columns,
+        )
+    all_rows: list[dict[str, Any]] = []
+    offset = 0
+    while len(all_rows) < max_rows:
+        try:
+            chunk = repo.list_for_user(
+                table,
+                user_id,
+                filters=filters,
+                order_by=order_by,
+                desc=desc,
+                limit=batch_size,
+                offset=offset,
+                user_col=user_col,
+                columns=columns,
+            )
+        except TypeError:
+            extra_kwargs = {"user_col": user_col} if user_col != "user_id" else {}
+            chunk = repo.list_for_user(
+                table,
+                user_id,
+                filters=filters,
+                order_by=order_by,
+                desc=desc,
+                limit=batch_size,
+                offset=offset,
+                **extra_kwargs,
+            )
+        if not chunk:
+            break
+        all_rows.extend(chunk)
+        if len(chunk) < batch_size:
+            break
+        offset += batch_size
+    return all_rows[:max_rows]

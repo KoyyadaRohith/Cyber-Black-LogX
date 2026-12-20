@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
@@ -59,7 +59,8 @@ function getSeverityBadgeClass(severity) {
 function ThreatDetectionPage() {
   const { user } = useAuth();
   const { settings } = useSettings();
-  const { activeLogSetId } = useLogSet();
+  const { activeLogSetId, logSets } = useLogSet();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [inspectedLogSet, setInspectedLogSet] = useState(null);
   const [activeTab, setActiveTab] = useState('results');
   const [selectedDetectionId, setSelectedDetectionId] = useState(null);
@@ -67,6 +68,25 @@ function ThreatDetectionPage() {
 
   const pageSize = Number(settings?.application?.table_page_size || 25);
   const logSetList = useLogSetOverview({ pageSize, activeLogSetId });
+
+  useEffect(() => {
+    const paramLogSetId = searchParams.get('log_set_id');
+    const paramLogSetName = searchParams.get('log_set_name');
+    if (!paramLogSetId) return;
+    const matched =
+      (logSetList.rows || []).find((r) => r.id === paramLogSetId) ||
+      (logSets || []).find((r) => r.id === paramLogSetId);
+    setInspectedLogSet(
+      matched || {
+        id: paramLogSetId,
+        name: paramLogSetName || 'Log Set',
+      }
+    );
+    const next = new URLSearchParams(searchParams);
+    next.delete('log_set_id');
+    next.delete('log_set_name');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, logSetList.rows, logSets]);
   const scopedLogSetId = inspectedLogSet?.id || activeLogSetId || null;
 
   const [summary, setSummary] = useState(null);
@@ -222,16 +242,6 @@ function ThreatDetectionPage() {
             Identify and analyze suspicious activities using ML and security rules.
           </p>
         </div>
-
-        <button
-          type="button"
-          className="btn btn-primary d-inline-flex align-items-center gap-2 rounded-3 cbl-log-upload-btn"
-          onClick={handleRunDetection}
-          disabled={runningDetection}
-        >
-          <Play size={15} />
-          <span>{runningDetection ? 'Processing...' : 'Run Detection'}</span>
-        </button>
       </div>
 
       {runFeedback ? (
@@ -623,7 +633,6 @@ function ThreatDetectionPage() {
                       <th>Score</th>
                       <th>Severity</th>
                       <th>Status</th>
-                      <th>Review</th>
                       <th>Action</th>
                     </tr>
                   </thead>
@@ -681,9 +690,6 @@ function ThreatDetectionPage() {
                             >
                               {item.status_label}
                             </span>
-                          </td>
-                          <td className="small text-nowrap text-secondary">
-                            {formatAnalystReviewLabel(item.analyst_status)}
                           </td>
                           <td>
                             <button

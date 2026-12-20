@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 
 
 def _parse_iso_utc(value: Any) -> datetime | None:
@@ -25,10 +25,10 @@ class DashboardService:
 
     def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000)
-        incidents = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500)
-        recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        incidents = fetch_all_user_rows(self.repo, "incidents", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        recs = fetch_all_user_rows(self.repo, "security_recommendations", user_id, filters=flt)
 
         risk_counts = Counter(a.get("risk_level") for a in alerts)
         open_incidents = sum(
@@ -73,7 +73,7 @@ class DashboardService:
                 (str(alert.get("analysis_job_id") or ""), str(alert.get("record_id") or ""))
             )
             if not item.get("title"):
-                from backend.services.threat_detection_service import _derive_activity
+                from services.threat_detection_service import _derive_activity
 
                 item["title"] = _derive_activity(alert, parsed)
             if not item.get("source_ip") and parsed and parsed.get("source_ip"):
@@ -85,7 +85,7 @@ class DashboardService:
 
     def get_risk_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, int]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt, columns="risk_level")
         counts = Counter(a.get("risk_level") for a in alerts)
         return {lvl: counts.get(lvl, 0) for lvl in ("LOW", "MEDIUM", "HIGH", "CRITICAL")}
 
@@ -99,8 +99,8 @@ class DashboardService:
             raise ValueError("range must be one of ('24h', '7d', '30d').")
 
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=200)
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=500)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
 
         now = datetime.now(timezone.utc)
         buckets: list[dict[str, Any]] = []

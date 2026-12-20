@@ -378,7 +378,7 @@ function LogJobDetailsView({ jobId, onBack }) {
                       </td>
                       <td className="text-nowrap">{rec.username || '—'}</td>
                       <td>{rec.event_type || '—'}</td>
-                      <td>{rec.status || rec.parse_status || '—'}</td>
+                      <td>{rec.status || rec.action || rec.parse_status || '—'}</td>
                       <td>
                         <span
                           className={`cbl-dash-severity-pill ${getDetectionBadgeClass(
@@ -465,6 +465,7 @@ function LogJobDetailsView({ jobId, onBack }) {
               ['Destination Port', selectedRecord.destination_port],
               ['Action', selectedRecord.action],
               ['Status', selectedRecord.status],
+              ['Message', selectedRecord.message],
               ['Parse Status', selectedRecord.parse_status],
               ['Detection Status', selectedRecord.detection_status],
               ['Risk Level', selectedRecord.risk_level],

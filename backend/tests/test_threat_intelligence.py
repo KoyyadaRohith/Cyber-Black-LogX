@@ -349,3 +349,110 @@ def test_end_to_end_upload_auto_enrichment_and_detection_linking(tmp_path):
     assert clean_comb["verdict"] == "NO KNOWN MALICIOUS INDICATORS"
     assert any("does not guarantee" in lim for lim in clean_comb["limitations"])
 
+
+def test_ti_incomplete_payload_controlled_retry_internal_classification_and_inplace_refresh():
+    # 1. Incomplete 200 OK payloads must be UNAVAILABLE, never falsely clean
+    vt_bad = VirusTotalService(api_key="vt-k", backoff_base=0.01, http_client=SequenceHTTPClient([MockResp(200, {"data": {}})]))
+    ab_bad = AbuseIPDBService(api_key="ab-k", backoff_base=0.01, http_client=SequenceHTTPClient([MockResp(200, {"data": {}})]))
+    assert vt_bad.lookup_ip("8.8.8.8")["status"] == "UNAVAILABLE"
+    assert ab_bad.lookup_ip("8.8.8.8")["status"] == "UNAVAILABLE"
+    status_bad, comb_bad = build_combined_assessment(vt_bad.lookup_ip("8.8.8.8"), ab_bad.lookup_ip("8.8.8.8"))
+    assert status_bad == "FAILED"
+    assert comb_bad["verdict"] == "INSUFFICIENT DATA"
+
+    # 2. Controlled retry on small Retry-After (<= 2s) succeeds on retry
+    vt_retry = SequenceHTTPClient([
+        MockResp(429, headers={"Retry-After": "0.05"}),
+        MockResp(200, {"data": {"attributes": {"last_analysis_stats": {"malicious": 1, "suspicious": 0, "harmless": 50, "undetected": 0}}}}),
+    ])
+    vt_retry_res = VirusTotalService(api_key="vt-k", max_retries=1, backoff_base=0.01, http_client=vt_retry).lookup_ip("1.1.1.1")
+    assert vt_retry_res["status"] == "COMPLETED"
+    assert len(vt_retry.calls) == 2
+
+    # 3. Private IP classified as internal network indicator + deduplicated per log_set_id
+    repo = InMemoryRepo()
+    user_id = "user-ti-2"
+    svc = ThreatIntelligenceService(
+        repo=repo,
+        virustotal=VirusTotalService(api_key="vt-k", backoff_base=0.01, http_client=SequenceHTTPClient([
+            MockResp(200, {"data": {"attributes": {"last_analysis_stats": {"malicious": 3, "suspicious": 0, "harmless": 40, "undetected": 0}}}}),
+        ])),
+        abuseipdb=AbuseIPDBService(api_key="ab-k", backoff_base=0.01, http_client=SequenceHTTPClient([
+            MockResp(200, {"data": {"abuseConfidenceScore": 80, "totalReports": 10, "numDistinctUsers": 4}}),
+        ])),
+        auto_enrich_limit=1,
+    )
+    priv_1 = svc.lookup_ip(user_id, "10.20.5.14", investigation_type="automatic", log_set_id="ls-1")
+    priv_2 = svc.lookup_ip(user_id, "10.20.5.14", investigation_type="automatic", log_set_id="ls-1")
+    assert priv_1["lookup_status"] == "SKIPPED_PRIVATE_IP"
+    assert priv_1["indicator_scope"] == "INTERNAL"
+    assert priv_1["classification"] == "INTERNAL_NETWORK_INDICATOR"
+    assert priv_1["display_verdict"] == "Internal Network"
+    assert priv_2["cached"] is True
+
+    # 4. In-place refresh resolves SKIPPED_QUOTA without leaving stale row
+    quota_row = repo.insert_one(
+        "threat_intelligence_lookups",
+        {
+            "user_id": user_id,
+            "ip_address": "94.180.139.162",
+            "lookup_type": "automatic",
+            "lookup_status": "SKIPPED_QUOTA",
+            "verdict": "INSUFFICIENT DATA",
+            "log_set_id": "ls-1",
+            "queried_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": None,
+        },
+    )
+    resolved = svc.refresh_lookup(quota_row["id"], user_id)
+    assert resolved is not None
+    assert resolved["id"] == quota_row["id"]
+    assert resolved["lookup_status"] == "COMPLETED"
+    assert resolved["display_verdict"] == "HIGHLY SUSPICIOUS"
+    assert len([r for r in repo.tables["threat_intelligence_lookups"] if r["ip_address"] == "94.180.139.162"]) == 1
+
+    # 5. Auto-enrichment checks cache BEFORE quota limit
+    auto = svc.enrich_suspicious_ips_for_job(
+        user_id,
+        "job-cache-first",
+        [{"source_ip": "94.180.139.162"}, {"source_ip": "10.20.5.14"}],
+        log_set_id="ls-1",
+    )
+    by_ip = {r["ip_address"]: r for r in auto["results"]}
+    assert by_ip["94.180.139.162"]["lookup_status"] == "COMPLETED"
+    assert by_ip["94.180.139.162"]["cached"] is True
+
+    # 6. Exact screenshot cases: 198.51.100.77, 203.0.113.45, and legacy 94.180.139.162 SKIPPED_QUOTA
+    res_198 = svc.lookup_ip(user_id, "198.51.100.77", investigation_type="automatic", log_set_id="ls-shot")
+    res_203 = svc.lookup_ip(user_id, "203.0.113.45", investigation_type="automatic", log_set_id="ls-shot")
+    assert res_198["lookup_status"] == "SKIPPED_RESERVED_IP"
+    assert res_198["indicator_scope"] == "RESERVED"
+    assert res_198["display_verdict"] == "Reserved/Test IP"
+    assert res_198["display_status"] == "Reserved/Test IP"
+    assert res_203["lookup_status"] == "SKIPPED_RESERVED_IP"
+    assert res_203["display_verdict"] == "Reserved/Test IP"
+    assert res_203["display_status"] == "Reserved/Test IP"
+
+    # Legacy DB row (without display_verdict/display_status stored in JSONB) for 94.180.139.162 SKIPPED_QUOTA
+    legacy_quota = repo.insert_one(
+        "threat_intelligence_lookups",
+        {
+            "user_id": user_id,
+            "ip_address": "94.180.139.162",
+            "lookup_type": "automatic",
+            "lookup_status": "SKIPPED_QUOTA",
+            "verdict": "INSUFFICIENT DATA",
+            "combined_assessment": {"verdict": "INSUFFICIENT DATA"},
+            "log_set_id": "ls-shot",
+            "queried_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": None,
+        },
+    )
+    hist_shot = svc.list_history(user_id, log_set_id="ls-shot")
+    shot_by_ip = {item["ip_address"]: item for item in hist_shot["lookups"]}
+    assert shot_by_ip["94.180.139.162"]["display_verdict"] == "Unknown"
+    assert shot_by_ip["94.180.139.162"]["display_status"] == "Deferred (Quota)"
+    assert shot_by_ip["198.51.100.77"]["display_verdict"] == "Reserved/Test IP"
+    assert shot_by_ip["203.0.113.45"]["display_verdict"] == "Reserved/Test IP"
+    assert legacy_quota["id"] == shot_by_ip["94.180.139.162"]["id"]
+

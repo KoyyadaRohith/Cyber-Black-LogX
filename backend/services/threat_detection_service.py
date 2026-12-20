@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 from services.alert_service import AlertService
 from services.log_analysis_service import _to_ml_record
 from services.threat_detection import build_alert_records
@@ -132,9 +132,9 @@ class ThreatDetectionService:
         log_set_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        parsed_rows = fetch_all_user_rows(self.repo, "parsed_log_records", user_id, filters=flt)
 
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
         parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -203,9 +203,13 @@ class ThreatDetectionService:
 
     def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
-        completed_jobs = [j for j in jobs if str(j.get("analysis_status", "")).upper() == "COMPLETED"]
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        completed_jobs = [
+            j
+            for j in jobs
+            if str(j.get("analysis_status", "")).upper() in ("COMPLETED", "COMPLETED_WITH_WARNINGS")
+        ]
 
         suspicious = sum(1 for a in alerts if str(a.get("detection_status", "")).upper() == "SUSPICIOUS")
         normal = sum(1 for a in alerts if str(a.get("detection_status", "")).upper() == "BASELINE")
@@ -323,10 +327,31 @@ class ThreatDetectionService:
         ti_by_ip = self._load_ti_by_ip(user_id, parsed_by_key, [alert])
         return {"detection": self._serialize_detection(alert, jobs_by_id, parsed_by_key, ti_by_ip=ti_by_ip)}
 
-    def run_detection(self, user_id: str) -> dict[str, Any]:
+    def run_detection(
+        self,
+        user_id: str,
+        log_set_id: str | None = None,
+        analysis_job_id: str | None = None,
+        include_threat_intelligence: bool = False,
+    ) -> dict[str, Any]:
         """Run existing ML & rule-based detection on eligible processed logs without duplicates."""
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, limit=500, offset=0)
-        completed_jobs = [j for j in jobs if str(j.get("analysis_status", "")).upper() == "COMPLETED"]
+        job_filters: dict[str, Any] = {}
+        if log_set_id:
+            job_filters["log_set_id"] = log_set_id
+        jobs = self.repo.list_for_user(
+            "log_analysis_jobs",
+            user_id,
+            filters=job_filters or None,
+            limit=500,
+            offset=0,
+        )
+        if analysis_job_id:
+            jobs = [j for j in jobs if str(j.get("id") or "") == str(analysis_job_id)]
+        completed_jobs = [
+            j
+            for j in jobs
+            if str(j.get("analysis_status", "")).upper() in ("COMPLETED", "COMPLETED_WITH_WARNINGS")
+        ]
         if not completed_jobs:
             return {
                 "status": "NO_PROCESSED_LOGS",
@@ -338,7 +363,22 @@ class ThreatDetectionService:
                 "normal_found": 0,
             }
 
-        existing_alerts = self.repo.list_for_user("detection_alerts", user_id, limit=2000, offset=0)
+        alert_filters = {"log_set_id": log_set_id} if log_set_id else None
+        if hasattr(self.repo, "list_all_for_user"):
+            existing_alerts = self.repo.list_all_for_user(
+                "detection_alerts",
+                user_id,
+                filters=alert_filters,
+                columns="analysis_job_id,record_id",
+            )
+        else:
+            existing_alerts = self.repo.list_for_user(
+                "detection_alerts",
+                user_id,
+                filters=alert_filters,
+                limit=2000,
+                offset=0,
+            )
         existing_keys = {
             (str(a.get("analysis_job_id") or ""), str(a.get("record_id") or ""))
             for a in existing_alerts
@@ -495,6 +535,47 @@ class ThreatDetectionService:
                     {"records_flagged": prev_flagged + newly_flagged},
                 )
 
+        ti_summary: dict[str, Any] | None = None
+        if include_threat_intelligence:
+            from services.threat_intelligence import ThreatIntelligenceService
+
+            ti_svc = ThreatIntelligenceService(repo=self.repo)
+            total_ti_ips = 0
+            total_ti_enriched = 0
+            ti_results: list[dict[str, Any]] = []
+            for job in completed_jobs:
+                j_id = str(job["id"])
+                j_ls_id = job.get("log_set_id")
+                j_rows = self.repo.list_for_user(
+                    "parsed_log_records",
+                    user_id,
+                    filters={"analysis_job_id": j_id},
+                    order_by="row_number",
+                    desc=False,
+                    limit=1000,
+                    offset=0,
+                )
+                valid_j_rows = [r for r in j_rows if str(r.get("parse_status", "")).upper() == "PARSED"]
+                if not valid_j_rows:
+                    continue
+                try:
+                    j_ti = ti_svc.enrich_suspicious_ips_for_job(
+                        user_id=user_id,
+                        analysis_job_id=j_id,
+                        suspicious_rows=valid_j_rows,
+                        log_set_id=str(j_ls_id) if j_ls_id else None,
+                    )
+                    total_ti_ips += int(j_ti.get("total_unique_ips") or 0)
+                    total_ti_enriched += int(j_ti.get("enriched_count") or 0)
+                    ti_results.extend(j_ti.get("results") or [])
+                except Exception:
+                    continue
+            ti_summary = {
+                "total_unique_ips": total_ti_ips,
+                "enriched_count": total_ti_enriched,
+                "results": ti_results,
+            }
+
         return {
             "status": "COMPLETED",
             "message": (
@@ -507,6 +588,7 @@ class ThreatDetectionService:
             "skipped_duplicates": skipped_duplicates,
             "suspicious_found": suspicious_found,
             "normal_found": normal_found,
+            **({"threat_intelligence": ti_summary} if ti_summary is not None else {}),
         }
 
     def get_ml_analysis(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:

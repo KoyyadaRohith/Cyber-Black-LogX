@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 from services.threat_detection.risk_assessor import RiskAssessmentEngine
 from services.threat_detection_service import (
     _derive_activity,
@@ -109,9 +109,9 @@ class RiskAssessmentService:
         log_set_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
-        jobs = self.repo.list_for_user("log_analysis_jobs", user_id, filters=flt, limit=500, offset=0)
-        parsed_rows = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
+        jobs = fetch_all_user_rows(self.repo, "log_analysis_jobs", user_id, filters=flt)
+        parsed_rows = fetch_all_user_rows(self.repo, "parsed_log_records", user_id, filters=flt)
 
         jobs_by_id = {str(j["id"]): j for j in jobs if j.get("id")}
         parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -134,8 +134,17 @@ class RiskAssessmentService:
         parsed_rec = parsed_by_key.get((jid, rid))
 
         rf_score = float(alert.get("random_forest_suspicion_score") or 0.0)
-        risk_score = round(rf_score * 100, 1)
-        risk_level = str(alert.get("risk_level") or "LOW").upper()
+        rf_pct = round(rf_score * 100, 1)
+        domain_app = str(alert.get("domain_applicability") or "APPLICABLE")
+        if alert.get("composite_risk_score") is not None:
+            risk_score = round(float(alert["composite_risk_score"]), 1)
+            risk_level = RiskAssessmentEngine.map_score_to_level(risk_score)
+            methodology_ver = str(alert.get("risk_methodology_version") or RiskAssessmentEngine.METHODOLOGY_VERSION)
+        else:
+            # Preserve legacy v1 records untouched until approved backfill is applied
+            risk_score = rf_pct
+            risk_level = str(alert.get("risk_level") or "LOW").upper()
+            methodology_ver = str(alert.get("risk_methodology_version") or "v1.0.0-legacy")
 
         return {
             "id": alert.get("id"),
@@ -145,9 +154,12 @@ class RiskAssessmentService:
             "destination_ip": (parsed_rec or {}).get("destination_ip") or alert.get("destination_computer") or None,
             "source_log_file": (job or {}).get("dataset_name") or None,
             "risk_score": risk_score,
+            "rf_suspicion_score_pct": rf_pct,
             "suspicion_score": round(rf_score, 4),
             "anomaly_score": round(float(alert.get("isolation_forest_anomaly_score") or 0.0), 4),
             "frequency_baseline_score": alert.get("frequency_baseline_score"),
+            "risk_methodology_version": methodology_ver,
+            "domain_applicability": domain_app,
             "risk_level": risk_level,
             "risk_label": _format_risk_label(risk_level),
             "evidence_strength": alert.get("evidence_strength") or "BASELINE",
@@ -166,7 +178,7 @@ class RiskAssessmentService:
 
     def get_summary(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
         critical = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "HIGH")
         medium = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "MEDIUM")
@@ -183,7 +195,7 @@ class RiskAssessmentService:
 
     def get_distribution(self, user_id: str, log_set_id: str | None = None) -> dict[str, Any]:
         flt = {"log_set_id": log_set_id} if log_set_id else None
-        alerts = self.repo.list_for_user("detection_alerts", user_id, filters=flt, limit=1000, offset=0)
+        alerts = fetch_all_user_rows(self.repo, "detection_alerts", user_id, filters=flt)
         total = len(alerts)
         critical = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "CRITICAL")
         high = sum(1 for a in alerts if str(a.get("risk_level", "")).upper() == "HIGH")

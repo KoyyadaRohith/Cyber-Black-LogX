@@ -6,7 +6,7 @@ const API_BASE_URL =
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -345,8 +345,10 @@ export const fetchThreatDetectionResultDetailsApi = async (detectionId) => {
   return response.data;
 };
 
-export const runThreatDetectionApi = async () => {
-  const response = await apiClient.post('/v1/threat-detection/run', {}, { timeout: 60000 });
+export const runThreatDetectionApi = async (payload = {}) => {
+  const response = await apiClient.post('/v1/threat-detection/run', payload || {}, {
+    timeout: 60000,
+  });
   return response.data;
 };
 
@@ -620,12 +622,51 @@ export const fetchThreatIntelDetailsApi = async (lookupId) => {
   return response.data;
 };
 
-export const lookupThreatIntelIpApi = async (ipAddress, investigationType = 'manual') => {
-  const response = await apiClient.post('/v1/threat-intelligence/lookup', {
-    ip_address: ipAddress,
-    investigation_type: investigationType,
+export const fetchThreatIntelLogSetsApi = async (params = {}, options = {}) => {
+  const response = await apiClient.get('/v1/threat-intelligence/log-sets', {
+    params,
+    signal: options.signal,
   });
   return response.data;
+};
+
+export const fetchLogSetThreatIndicatorsApi = async (logSetId) => {
+  const response = await apiClient.get(`/v1/threat-intelligence/log-sets/${logSetId}/indicators`);
+  return response.data;
+};
+
+export const fetchLogSetThreatLogsApi = async (logSetId) => {
+  const response = await apiClient.get(`/v1/threat-intelligence/log-sets/${logSetId}/logs`);
+  return response.data;
+};
+
+export const lookupThreatIntelIpApi = async (
+  indicator,
+  investigationType = 'manual',
+  logSetId = null,
+  indicatorType = null
+) => {
+  const response = await apiClient.post('/v1/threat-intelligence/lookup', {
+    indicator,
+    ip_address: indicator,
+    ...(indicatorType ? { indicator_type: indicatorType } : {}),
+    investigation_type: investigationType,
+    ...(logSetId ? { log_set_id: logSetId } : {}),
+  });
+  return response.data;
+};
+
+export const downloadThreatIntelPdfApi = async (lookupId) => {
+  const response = await apiClient.get(`/v1/threat-intelligence/${lookupId}/export/pdf`, {
+    responseType: 'blob',
+    timeout: 60000,
+  });
+  return {
+    blob: response.data,
+    filename:
+      parseDownloadFilename(response.headers?.['content-disposition']) ||
+      `threat_intelligence_${lookupId}.pdf`,
+  };
 };
 
 export const bulkLookupThreatIntelApi = async (ipAddresses) => {
@@ -647,6 +688,32 @@ export const bulkAlertActionApi = async (payload) => {
 
 export const bulkRecommendationActionApi = async (payload) => {
   const response = await apiClient.post('/v1/recommendations/bulk-action', payload);
+  return response.data;
+};
+
+export const fetchGroupedRecommendationsApi = async (logSetId, params = {}, config = {}) => {
+  const response = await apiClient.get(`/v1/recommendations/log-sets/${logSetId}/grouped`, {
+    params,
+    ...config,
+  });
+  return response.data;
+};
+
+export const updateGroupedRecommendationStatusApi = async (logSetId, payload) => {
+  const response = await apiClient.patch(
+    `/v1/recommendations/log-sets/${logSetId}/group-status`,
+    payload
+  );
+  return response.data;
+};
+
+export const updateLogSetInvestigationApi = async (logSetId, payload) => {
+  const response = await apiClient.patch(`/v1/log-sets/${logSetId}/investigation`, payload);
+  return response.data;
+};
+
+export const fetchLogSetActivityApi = async (logSetId) => {
+  const response = await apiClient.get(`/v1/log-sets/${logSetId}/activity`);
   return response.data;
 };
 

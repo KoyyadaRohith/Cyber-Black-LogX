@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timezone
 import gzip
+import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,12 +17,16 @@ import uuid
 
 from database.repositories.supabase_repository import SupabaseRepository
 from services.alert_service import AlertService
+from services.auth_service import ConflictError
 from services.log_set_service import LogSetService
+
+logger = logging.getLogger("cyber_black_logx.log_analysis")
 from services.profile_service import ProfileService
 from services.storage_service import LOG_UPLOADS_BUCKET, StorageService, is_supabase_storage_enabled
 from services.threat_detection import build_alert_records
+from services.threat_detection.risk_assessor import infer_domain_applicability
 
-ALLOWED_EXTENSIONS = {".log", ".csv", ".txt"}
+ALLOWED_EXTENSIONS = {".log", ".csv"}
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB
 DISALLOWED_MIME_PREFIXES = ("image/", "audio/", "video/")
 DISALLOWED_MIME_TYPES = {
@@ -33,10 +39,14 @@ DISALLOWED_MIME_TYPES = {
 }
 
 STATUS_DISPLAY_MAP = {
+    "QUEUED": "Queued",
     "PENDING": "Uploaded",
     "RUNNING": "Processing",
     "COMPLETED": "Completed",
+    "COMPLETED_WITH_WARNINGS": "Completed with Warnings",
+    "PARTIALLY_FAILED": "Partially Failed",
     "FAILED": "Failed",
+    "CANCELLED": "Cancelled",
     "UPLOADED": "Uploaded",
     "PROCESSING": "Processing",
 }
@@ -262,7 +272,7 @@ class LogAnalysisService:
         ext = Path(clean_name).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise ValueError(
-                f"Unsupported file extension '{ext or 'none'}'. Allowed formats: .log, .csv, .txt."
+                f"Unsupported file extension '{ext or 'none'}'. Allowed formats: .log, .csv."
             )
 
         clean_mime = (mime_type or "").strip().lower().split(";")[0]
@@ -308,7 +318,7 @@ class LogAnalysisService:
         ext = Path(clean_name).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
             raise ValueError(
-                f"Unsupported file extension '{ext or 'none'}'. Allowed formats: .log, .csv, .txt."
+                f"Unsupported file extension '{ext or 'none'}'. Allowed formats: .log, .csv."
             )
 
         clean_mime = (mime_type or "").strip().lower().split(";")[0]
@@ -325,7 +335,7 @@ class LogAnalysisService:
             raise ValueError("Uploaded file exceeds the 100 MB maximum size limit.")
 
         if b"\x00" in raw_bytes[:8192]:
-            raise ValueError("Binary content is not allowed. Upload plain-text .log, .csv, or .txt files.")
+            raise ValueError("Binary content is not allowed. Upload plain-text .log or .csv files.")
 
         return clean_name, ext
 
@@ -624,6 +634,7 @@ class LogAnalysisService:
         email: str | None = None,
         log_set_id: str | None = None,
         log_set_name: str | None = None,
+        allow_duplicate: bool = False,
     ) -> dict[str, Any]:
         verified_path = StorageService.verify_user_object_path(user_id, storage_path)
         self.validate_upload_metadata(filename, None, mime_type)
@@ -639,6 +650,7 @@ class LogAnalysisService:
             existing_stored_ref=verified_path,
             log_set_id=log_set_id,
             log_set_name=log_set_name,
+            allow_duplicate=allow_duplicate,
         )
 
     def upload_and_process(
@@ -651,8 +663,36 @@ class LogAnalysisService:
         existing_stored_ref: str | None = None,
         log_set_id: str | None = None,
         log_set_name: str | None = None,
+        allow_duplicate: bool = False,
     ) -> dict[str, Any]:
         clean_name, ext = self.validate_upload(filename, raw_bytes, mime_type)
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        if not allow_duplicate:
+            try:
+                existing_jobs = self.repo.list_for_user(
+                    "log_analysis_jobs",
+                    user_id,
+                    filters={"file_sha256": file_sha256},
+                    limit=5,
+                    offset=0,
+                )
+            except Exception as exc:
+                err_str = str(exc)
+                if "file_sha256" in err_str or "42703" in err_str or "PGRST204" in err_str:
+                    existing_jobs = []
+                else:
+                    raise
+            active_dup = next(
+                (j for j in existing_jobs if str(j.get("analysis_status") or "").upper() not in ("FAILED", "CANCELLED")),
+                None,
+            )
+            if active_dup is not None:
+                raise ConflictError(
+                    f"Duplicate log file detected: '{clean_name}' matches existing analysis job '{active_dup.get('id')}'. "
+                    "Pass allow_duplicate=true to intentionally re-analyze."
+                )
+
         text = self._decode_text(raw_bytes)
         source_label = _infer_source_label(clean_name, text[:2048])
 
@@ -710,12 +750,21 @@ class LogAnalysisService:
             "file_size_bytes": len(raw_bytes),
             "mime_type": (mime_type or "text/plain").split(";")[0],
             "source_label": source_label,
+            "file_sha256": file_sha256,
             "total_records": 0,
             "failed_records": 0,
         }
         if effective_log_set_id:
             job_payload["log_set_id"] = effective_log_set_id
-        job = self.repo.insert_one("log_analysis_jobs", job_payload)
+        try:
+            job = self.repo.insert_one("log_analysis_jobs", job_payload)
+        except Exception as exc:
+            err_str = str(exc)
+            if "file_sha256" in err_str or "42703" in err_str or "PGRST204" in err_str:
+                job_payload.pop("file_sha256", None)
+                job = self.repo.insert_one("log_analysis_jobs", job_payload)
+            else:
+                raise
 
         try:
 
@@ -723,13 +772,15 @@ class LogAnalysisService:
             ml_records = [_to_ml_record(r, default_epoch + idx) for idx, r in enumerate(valid_rows)]
 
             detector, assessor, recommender = self.alert_service._engines()
+            domain_app = infer_domain_applicability(source_label)
             detections = detector.detect(ml_records)
-            assessments = assessor.assess_batch(detections)
+            assessments = assessor.assess_batch(detections, domain_applicability=domain_app)
             alerts = build_alert_records(detections, assessments, include_low=True)
             recs = recommender.recommend_batch(alerts) if alerts else []
 
             det_by_record = {d["record_id"]: d for d in detections}
             risk_by_record = {a["record_id"]: a["risk_level"] for a in alerts}
+            assess_by_record = {r["record_id"]: r for r in assessments}
             flagged_count = sum(1 for a in alerts if a["risk_level"] != "LOW")
 
             alert_payloads = [
@@ -746,6 +797,9 @@ class LogAnalysisService:
                     "detection_status": det["detection_status"],
                     "detection_categories": alert["all_detected_patterns"],
                     "risk_level": alert["risk_level"],
+                    "composite_risk_score": assess_by_record[alert["record_id"]]["composite_risk_score"],
+                    "risk_methodology_version": assess_by_record[alert["record_id"]]["risk_methodology_version"],
+                    "domain_applicability": domain_app,
                     "evidence_strength": alert["evidence_strength"],
                     "random_forest_suspicion_score": alert["suspicion_score"],
                     "isolation_forest_anomaly_score": alert["anomaly_score"],
@@ -758,7 +812,24 @@ class LogAnalysisService:
                 }
                 for det, risk, alert in zip(detections, assessments, alerts)
             ]
-            inserted_alerts = self.repo.insert_many("detection_alerts", alert_payloads)
+            try:
+                inserted_alerts = self.repo.insert_many("detection_alerts", alert_payloads)
+            except Exception as exc:
+                err_str = str(exc)
+                if (
+                    "42703" in err_str
+                    or "PGRST204" in err_str
+                    or "composite_risk_score" in err_str
+                    or "risk_methodology_version" in err_str
+                    or "domain_applicability" in err_str
+                ):
+                    for ap in alert_payloads:
+                        ap.pop("composite_risk_score", None)
+                        ap.pop("risk_methodology_version", None)
+                        ap.pop("domain_applicability", None)
+                    inserted_alerts = self.repo.insert_many("detection_alerts", alert_payloads)
+                else:
+                    raise
             alert_id_by_external = {
                 row["external_alert_id"]: row["id"]
                 for row in inserted_alerts
@@ -821,6 +892,12 @@ class LogAnalysisService:
                 )
             self.repo.insert_many("parsed_log_records", parsed_payloads)
 
+            processing_warnings: list[str] = []
+            if failed_rows:
+                processing_warnings.append(
+                    f"{len(failed_rows)} of {len(parsed_rows)} log record(s) failed parsing and were preserved with parse_status='FAILED'."
+                )
+
             ti_summary: dict[str, Any] = {"total_unique_ips": 0, "enriched_count": 0, "results": []}
             suspicious_rows = [
                 row
@@ -833,29 +910,84 @@ class LogAnalysisService:
                     if ti_svc is None:
                         from services.threat_intelligence import ThreatIntelligenceService
                         ti_svc = ThreatIntelligenceService(repo=self.repo)
-                    ti_summary = ti_svc.enrich_suspicious_ips_for_job(
-                        user_id=user_id,
-                        analysis_job_id=job["id"],
-                        suspicious_rows=suspicious_rows,
-                        log_set_id=effective_log_set_id,
+                    # Extract & deduplicate unique indicators locally; external lookups are analyst-initiated on demand
+                    if hasattr(ti_svc, "extract_log_set_indicators"):
+                        ti_summary = ti_svc.extract_log_set_indicators(
+                            user_id=user_id,
+                            log_set_id=effective_log_set_id,
+                            suspicious_rows=suspicious_rows,
+                        )
+                    else:
+                        ti_summary = ti_svc.enrich_suspicious_ips_for_job(
+                            user_id=user_id,
+                            analysis_job_id=job["id"],
+                            suspicious_rows=suspicious_rows,
+                            log_set_id=effective_log_set_id,
+                        )
+                    quota_deferred = sum(
+                        1 for r in (ti_summary.get("results") or []) if r.get("lookup_status") == "SKIPPED_QUOTA"
                     )
-                except Exception:
-                    ti_summary = {"total_unique_ips": 0, "enriched_count": 0, "results": [], "status": "UNAVAILABLE"}
+                    ti_failed = sum(
+                        1 for r in (ti_summary.get("results") or []) if r.get("lookup_status") in ("FAILED", "UNAVAILABLE")
+                    )
+                    if quota_deferred > 0:
+                        processing_warnings.append(
+                            f"{quota_deferred} public IP indicator(s) were deferred due to Threat Intelligence quota limits."
+                        )
+                    if ti_failed > 0:
+                        processing_warnings.append(
+                            f"{ti_failed} public IP Threat Intelligence lookup(s) failed or were unavailable."
+                        )
+                except Exception as ti_exc:
+                    logger.exception("ti_auto_enrichment_failed job_id=%s", job["id"])
+                    ti_summary = {
+                        "total_unique_ips": 0,
+                        "enriched_count": 0,
+                        "results": [],
+                        "status": "UNAVAILABLE",
+                        "error": str(ti_exc),
+                    }
+                    processing_warnings.append(
+                        "Optional Threat Intelligence enrichment failed; core ML detection completed."
+                    )
 
+            final_status = "COMPLETED_WITH_WARNINGS" if processing_warnings else "COMPLETED"
             completed_at = datetime.now(timezone.utc).isoformat()
-            updated_job = self.repo.update_for_user(
-                "log_analysis_jobs",
-                job["id"],
-                user_id,
-                {
-                    "analysis_status": "COMPLETED",
-                    "records_processed": len(valid_rows),
-                    "records_flagged": flagged_count,
-                    "total_records": len(parsed_rows),
-                    "failed_records": len(failed_rows),
-                    "completed_at": completed_at,
-                },
-            ) or job
+            update_payload: dict[str, Any] = {
+                "analysis_status": final_status,
+                "records_processed": len(valid_rows),
+                "records_flagged": flagged_count,
+                "total_records": len(parsed_rows),
+                "failed_records": len(failed_rows),
+                "processing_warnings": processing_warnings,
+                "processing_stage": "Completed with warnings" if processing_warnings else "Completed",
+                "completed_at": completed_at,
+            }
+            try:
+                updated_job = self.repo.update_for_user(
+                    "log_analysis_jobs",
+                    job["id"],
+                    user_id,
+                    update_payload,
+                ) or job
+            except Exception as exc:
+                err_str = str(exc)
+                if (
+                    "PGRST204" in err_str
+                    or "42703" in err_str
+                    or "processing_stage" in err_str
+                    or "processing_warnings" in err_str
+                ):
+                    update_payload.pop("processing_warnings", None)
+                    update_payload.pop("processing_stage", None)
+                    updated_job = self.repo.update_for_user(
+                        "log_analysis_jobs",
+                        job["id"],
+                        user_id,
+                        update_payload,
+                    ) or job
+                else:
+                    raise
 
             log_set_obj = None
             if effective_log_set_id:
@@ -873,6 +1005,7 @@ class LogAnalysisService:
                     "parsed_records": len(valid_rows),
                     "failed_records": len(failed_rows),
                     "flagged_records": flagged_count,
+                    "warnings": processing_warnings,
                 },
                 "threat_intelligence": ti_summary,
             }
@@ -921,7 +1054,29 @@ class LogAnalysisService:
                 except OSError:
                     pass
 
-        # Cascade-delete derived records across all modules (alerts, feedback, recommendations, incidents + notes/history, TI lookups, parsed rows)
+        # Prefer atomic PostgreSQL RPC when running against Supabase
+        if hasattr(self.repo, "call_rpc"):
+            try:
+                rpc_res = self.repo.call_rpc(
+                    "delete_analysis_job_atomic",
+                    {"p_job_id": str(job_id), "p_user_id": str(user_id)},
+                )
+                if isinstance(rpc_res, dict) and rpc_res.get("deleted"):
+                    rem_jobs = int(rpc_res.get("remaining_jobs") or 0)
+                    ls_id = rpc_res.get("log_set_id")
+                    if ls_id and rem_jobs > 0:
+                        try:
+                            LogSetService(repo=self.repo, profile_service=self.profile_service).refresh_log_set_summary(
+                                str(ls_id), user_id
+                            )
+                        except Exception:
+                            pass
+                    return True
+            except Exception:
+                # Fall back to ordered Python cascade if migration 013 RPC is not yet applied
+                pass
+
+        # Cascade-delete derived records across all modules using batched IN deletes
         job_alerts = self.repo.list_for_user(
             "detection_alerts",
             user_id,
@@ -929,41 +1084,44 @@ class LogAnalysisService:
             limit=5000,
             offset=0,
         )
-        for alert in job_alerts:
-            aid = alert.get("id")
-            if not aid:
-                continue
+        alert_ids = [str(a["id"]) for a in job_alerts if a.get("id")]
+        if alert_ids:
+            alert_id_set = set(alert_ids)
             try:
-                self.repo.delete_for_user("analyst_feedback", str(aid), user_id, id_col="alert_id")
-            except Exception:
-                pass
-            try:
-                alert_incidents = self.repo.list_for_user(
+                user_incidents = self.repo.list_for_user(
                     "incidents",
                     user_id,
-                    filters={"alert_id": str(aid)},
-                    limit=500,
+                    limit=2000,
                     offset=0,
                 )
-                for inc in alert_incidents:
-                    inc_id = inc.get("id")
-                    if not inc_id:
-                        continue
-                    for child_table in ("incident_investigation_notes", "incident_activity_history"):
-                        try:
-                            self.repo.delete_for_user(child_table, str(inc_id), user_id, id_col="incident_id")
-                        except Exception:
-                            pass
+                inc_ids = [
+                    str(inc["id"])
+                    for inc in user_incidents
+                    if inc.get("id") and str(inc.get("alert_id") or "") in alert_id_set
+                ]
             except Exception:
-                pass
-            try:
-                self.repo.delete_for_user("incidents", str(aid), user_id, id_col="alert_id")
-            except Exception:
-                pass
-            try:
-                self.repo.delete_for_user("security_recommendations", str(aid), user_id, id_col="alert_id")
-            except Exception:
-                pass
+                inc_ids = []
+
+            if inc_ids:
+                for child_table in ("incident_investigation_notes", "incident_activity_history"):
+                    try:
+                        if hasattr(self.repo, "bulk_delete_for_user"):
+                            self.repo.bulk_delete_for_user(child_table, inc_ids, user_id, id_col="incident_id")
+                        else:
+                            for inc_id in inc_ids:
+                                self.repo.delete_for_user(child_table, inc_id, user_id, id_col="incident_id")
+                    except Exception:
+                        pass
+
+            for alert_child in ("analyst_feedback", "incidents", "security_recommendations"):
+                try:
+                    if hasattr(self.repo, "bulk_delete_for_user"):
+                        self.repo.bulk_delete_for_user(alert_child, alert_ids, user_id, id_col="alert_id")
+                    else:
+                        for aid in alert_ids:
+                            self.repo.delete_for_user(alert_child, aid, user_id, id_col="alert_id")
+                except Exception:
+                    pass
 
         for table in ("detection_alerts", "threat_intelligence_lookups", "parsed_log_records"):
             try:
@@ -1144,66 +1302,22 @@ class LogAnalysisService:
             return None
         return found[0], found[1]
 
-    def build_sample_csv(self, max_rows: int = 20) -> dict[str, Any]:
-        """Build a real CSV sample from existing Phase 03/04 processed dataset resources."""
-        sample_files = [
-            self.sample_dir / "auth_confirmed_positives.jsonl.gz",
-            self.sample_dir / "auth_cleaned_sample.jsonl.gz",
-        ]
-        rows: list[dict[str, Any]] = []
-        for path in sample_files:
-            if not path.exists():
-                continue
-            limit_for_file = 5 if "positives" in path.name else (max_rows - len(rows))
-            if limit_for_file <= 0:
-                break
-            with gzip.open(path, "rt", encoding="utf-8") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    obj = json.loads(line)
-                    rows.append(obj)
-                    limit_for_file -= 1
-                    if limit_for_file <= 0 or len(rows) >= max_rows:
-                        break
-            if len(rows) >= max_rows:
-                break
+    def build_sample_csv(self, max_rows: int = 50) -> dict[str, Any]:
+        """Return the built-in synthetic security sample CSV for the Log Analysis Sample Logs option."""
+        from backend.services.sample_log_data import (
+            SAMPLE_SECURITY_LOGS_CSV,
+            SAMPLE_SECURITY_LOGS_FILENAME,
+        )
 
-        if not rows:
-            raise LookupError("Sample dataset files are not available in dataset/processed.")
-
-        out = io.StringIO()
-        fieldnames = [
-            "record_id",
-            "event_time",
-            "source_user_domain",
-            "source_computer",
-            "dest_computer",
-            "auth_type",
-            "logon_type",
-            "auth_orientation",
-            "success_or_failure",
-        ]
-        writer = csv.DictWriter(out, fieldnames=fieldnames)
-        writer.writeheader()
-        for idx, r in enumerate(rows, start=1):
-            writer.writerow(
-                {
-                    "record_id": r.get("record_id") or f"sample_{idx}",
-                    "event_time": r.get("event_time") or r.get("timestamp") or idx * 100,
-                    "source_user_domain": r.get("source_user_domain") or r.get("username") or "U1@DOM1",
-                    "source_computer": r.get("source_computer") or "C10",
-                    "dest_computer": r.get("dest_computer") or r.get("destination_computer") or "C20",
-                    "auth_type": r.get("auth_type") or "Kerberos",
-                    "logon_type": r.get("logon_type") or "Network",
-                    "auth_orientation": r.get("auth_orientation") or "LogOn",
-                    "success_or_failure": r.get("success_or_failure") or "Success",
-                }
-            )
-
+        lines = [line for line in SAMPLE_SECURITY_LOGS_CSV.strip().splitlines() if line.strip()]
+        if len(lines) <= 1:
+            raise LookupError("Sample security log dataset is empty.")
+        header, data_lines = lines[0], lines[1:]
+        selected = data_lines[:max_rows] if max_rows and max_rows > 0 else data_lines
+        csv_content = "\n".join([header, *selected]) + "\n"
         return {
-            "filename": "sample_auth_logs.csv",
+            "filename": SAMPLE_SECURITY_LOGS_FILENAME,
             "content_type": "text/csv",
-            "record_count": len(rows),
-            "csv_content": out.getvalue(),
+            "record_count": len(selected),
+            "csv_content": csv_content,
         }

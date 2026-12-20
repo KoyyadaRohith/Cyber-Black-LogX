@@ -119,7 +119,7 @@ def test_log_analysis_uploads_parsing_search_and_isolation(monkeypatch, tmp_path
     csv_body = csv_resp.get_json()
     job_csv = csv_body["job"]
     assert job_csv["dataset_name"] == "auth_logs.csv"
-    assert job_csv["status_label"] == "Completed"
+    assert job_csv["status_label"] == "Completed with Warnings"
     assert csv_body["summary"]["total_records"] == 3
     assert csv_body["summary"]["parsed_records"] == 2
     assert csv_body["summary"]["failed_records"] == 1
@@ -138,23 +138,31 @@ def test_log_analysis_uploads_parsing_search_and_isolation(monkeypatch, tmp_path
     assert log_resp.status_code == 201
     assert log_resp.get_json()["summary"]["parsed_records"] == 2
 
-    # 7. Valid TXT upload (JSON-lines + malformed JSON line)
-    txt_payload = (
+    # 7. Valid LOG upload (JSON-lines + malformed JSON line) and .txt rejection
+    log_payload = (
         '{"timestamp":"2026-11-30T12:00:00Z","source_ip":"45.141.85.22","username":"ops","status":"Fail","message":"Unusual IP"}\n'
         '{not valid json}\n'
     ).encode("utf-8")
-    txt_resp = client.post(
+    log_resp = client.post(
         "/api/v1/logs/upload",
         headers=headers_a,
-        data={"file": (io.BytesIO(txt_payload), "events.txt")},
+        data={"file": (io.BytesIO(log_payload), "events.log")},
         content_type="multipart/form-data",
     )
-    assert txt_resp.status_code == 201
-    assert txt_resp.get_json()["summary"]["parsed_records"] == 1
-    assert txt_resp.get_json()["summary"]["failed_records"] == 1
+    assert log_resp.status_code == 201
+    assert log_resp.get_json()["summary"]["parsed_records"] == 1
+    assert log_resp.get_json()["summary"]["failed_records"] == 1
+
+    txt_reject = client.post(
+        "/api/v1/logs/upload",
+        headers=headers_a,
+        data={"file": (io.BytesIO(log_payload), "events.txt")},
+        content_type="multipart/form-data",
+    )
+    assert txt_reject.status_code == 400
 
     # 8. List jobs with search & status filtering
-    list_resp = client.get("/api/v1/logs/jobs?search=auth_logs&status=Completed", headers=headers_a)
+    list_resp = client.get("/api/v1/logs/jobs?search=auth_logs&status=COMPLETED_WITH_WARNINGS", headers=headers_a)
     assert list_resp.status_code == 200
     assert list_resp.get_json()["total"] == 1
     assert list_resp.get_json()["jobs"][0]["id"] == job_csv["id"]
@@ -170,11 +178,13 @@ def test_log_analysis_uploads_parsing_search_and_isolation(monkeypatch, tmp_path
     assert dl_resp.status_code == 200
     assert b"103.21.56.78" in dl_resp.data
 
-    # 11. Sample logs endpoint returns real project sample CSV
+    # 11. Sample logs endpoint returns synthetic security sample CSV (50 rows)
     sample_resp = client.get("/api/v1/logs/sample", headers=headers_a)
     assert sample_resp.status_code == 200
-    assert sample_resp.get_json()["record_count"] > 0
-    assert "record_id,event_time" in sample_resp.get_json()["csv_content"]
+    assert sample_resp.get_json()["record_count"] == 50
+    assert "timestamp,event_id,incident_id,source_ip,destination_ip" in sample_resp.get_json()["csv_content"]
+    assert "CBL-SAMPLE-001" in sample_resp.get_json()["csv_content"]
+    assert "CBL-SAMPLE-050" in sample_resp.get_json()["csv_content"]
 
     # 12. Processing failure handling marks job FAILED cleanly
     class FailingDetector:

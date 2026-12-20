@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import threading
 from functools import wraps
 from typing import Any, Callable
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, g, jsonify, request, send_file
 from werkzeug.exceptions import HTTPException
 
 from database.repositories.supabase_repository import DatabaseUnavailableError
 from middleware.auth_middleware import require_auth
+from services.audit_service import AuditService
 from services.auth_service import SlidingWindowRateLimiter, TooManyRequestsError
 from services.threat_intelligence import ThreatIntelligenceService
 
@@ -122,6 +124,47 @@ def ti_history():
     ), 200
 
 
+@ti_bp.route("/log-sets", methods=["GET"])
+@require_auth
+@_handle_ti_errors
+def ti_log_sets():
+    svc = _get_ti_service()
+    search = request.args.get("search", "")
+    status = request.args.get("status", "ALL")
+    sort = request.args.get("sort", "newest")
+    try:
+        limit = max(1, min(int(request.args.get("limit", "25")), 100))
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError as exc:
+        raise ValueError("limit and offset must be valid integers.") from exc
+    return jsonify(
+        svc.list_log_sets_summary(
+            g.current_user["user_id"],
+            search=search,
+            status=status,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+    ), 200
+
+
+@ti_bp.route("/log-sets/<log_set_id>/indicators", methods=["GET"])
+@require_auth
+@_handle_ti_errors
+def ti_log_set_indicators(log_set_id: str):
+    svc = _get_ti_service()
+    return jsonify(svc.extract_log_set_indicators(g.current_user["user_id"], log_set_id=log_set_id)), 200
+
+
+@ti_bp.route("/log-sets/<log_set_id>/logs", methods=["GET"])
+@require_auth
+@_handle_ti_errors
+def ti_log_set_logs(log_set_id: str):
+    svc = _get_ti_service()
+    return jsonify(svc.get_log_set_logs(g.current_user["user_id"], log_set_id=log_set_id)), 200
+
+
 @ti_bp.route("/<lookup_id>", methods=["GET"])
 @require_auth
 @_handle_ti_errors
@@ -133,6 +176,19 @@ def ti_detail(lookup_id: str):
     return jsonify({"lookup": item}), 200
 
 
+def _safe_ti_audit(user_id: str, action: str, resource_id: str | None, details: dict[str, Any]) -> None:
+    try:
+        AuditService().log_action(
+            user_id=user_id,
+            action=action,
+            resource_type="threat_intelligence_lookups",
+            resource_id=resource_id,
+            details=details,
+        )
+    except Exception:
+        pass
+
+
 @ti_bp.route("/lookup", methods=["POST"])
 @require_auth
 @_handle_ti_errors
@@ -141,7 +197,7 @@ def ti_lookup():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object.")
-    ip_address = payload.get("ip_address")
+    ip_address = payload.get("ip_address") or payload.get("indicator")
     investigation_type = payload.get("investigation_type", "manual")
     log_set_id = payload.get("log_set_id") or None
     svc = _get_ti_service()
@@ -151,7 +207,35 @@ def ti_lookup():
         investigation_type=investigation_type,
         log_set_id=log_set_id,
     )
+    _safe_ti_audit(
+        g.current_user["user_id"],
+        "TI_MANUAL_LOOKUP",
+        result.get("id"),
+        {
+            "ip_address": result.get("ip_address"),
+            "lookup_status": result.get("lookup_status"),
+            "display_verdict": result.get("display_verdict"),
+            "cached": bool(result.get("cached")),
+        },
+    )
     return jsonify({"lookup": result}), 200
+
+
+@ti_bp.route("/<lookup_id>/export/pdf", methods=["GET"])
+@require_auth
+@_handle_ti_errors
+def ti_export_pdf(lookup_id: str):
+    svc = _get_ti_service()
+    exported = svc.export_lookup_pdf(lookup_id, g.current_user["user_id"])
+    if exported is None:
+        return _error_json("Not Found", "Threat intelligence lookup not found.", 404)
+    pdf_bytes, filename = exported
+    return send_file(
+        io.BytesIO(pdf_bytes),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=filename,
+    )
 
 
 @ti_bp.route("/bulk-lookup", methods=["POST"])
@@ -164,7 +248,14 @@ def ti_bulk_lookup():
         raise ValueError("Request body must be a JSON object.")
     ip_addresses = payload.get("ip_addresses")
     svc = _get_ti_service()
-    return jsonify(svc.bulk_lookup(g.current_user["user_id"], ip_addresses)), 200
+    res = svc.bulk_lookup(g.current_user["user_id"], ip_addresses)
+    _safe_ti_audit(
+        g.current_user["user_id"],
+        "TI_BULK_LOOKUP",
+        None,
+        {"count": res.get("count", 0)},
+    )
+    return jsonify(res), 200
 
 
 @ti_bp.route("/<lookup_id>/refresh", methods=["POST"])
@@ -176,4 +267,14 @@ def ti_refresh(lookup_id: str):
     result = svc.refresh_lookup(lookup_id, g.current_user["user_id"])
     if result is None:
         return _error_json("Not Found", "Threat intelligence lookup not found.", 404)
+    _safe_ti_audit(
+        g.current_user["user_id"],
+        "TI_LOOKUP_RETRY",
+        result.get("id"),
+        {
+            "ip_address": result.get("ip_address"),
+            "lookup_status": result.get("lookup_status"),
+            "display_verdict": result.get("display_verdict"),
+        },
+    )
     return jsonify({"lookup": result}), 200

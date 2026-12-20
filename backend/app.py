@@ -1,6 +1,7 @@
 """Flask application factory and entry point for Cyber Black LogX."""
 
 import os
+import warnings
 from flask import Flask
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -11,6 +12,11 @@ from utils.error_handlers import register_error_handlers
 
 def create_app(config_name: str | None = None) -> Flask:
     """Create and configure the Flask application instance."""
+    warnings.filterwarnings(
+        "ignore",
+        message=r".*sklearn\.utils\.parallel\.delayed.*",
+        category=UserWarning,
+    )
     app = Flask(__name__)
     config_class = get_config(config_name)
     app.config.from_object(config_class)
@@ -66,4 +72,4 @@ def create_app(config_name: str | None = None) -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=app.config.get("DEBUG", False))
+    app.run(host="0.0.0.0", port=5000, debug=app.config.get("DEBUG", False), threaded=True)

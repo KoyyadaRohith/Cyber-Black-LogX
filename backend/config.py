@@ -37,7 +37,7 @@ class BaseConfig:
     VIRUSTOTAL_API_KEY = os.getenv("VIRUSTOTAL_API_KEY", "").strip()
     ABUSEIPDB_API_KEY = os.getenv("ABUSEIPDB_API_KEY", "").strip()
     THREAT_INTEL_CACHE_TTL_HOURS = int(os.getenv("THREAT_INTEL_CACHE_TTL_HOURS", "24"))
-    THREAT_INTEL_AUTO_ENRICH_LIMIT = int(os.getenv("THREAT_INTEL_AUTO_ENRICH_LIMIT", "5"))
+    THREAT_INTEL_AUTO_ENRICH_LIMIT = int(os.getenv("THREAT_INTEL_AUTO_ENRICH_LIMIT", "15"))
     THREAT_INTEL_REQUEST_TIMEOUT = int(os.getenv("THREAT_INTEL_REQUEST_TIMEOUT", "10"))
 
     # SEC-02: Enforce 105 MB request-body cap at Flask/Werkzeug level

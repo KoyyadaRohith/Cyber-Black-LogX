@@ -20,6 +20,7 @@ function LogSetListTable({
   pageSize = 25,
   onPageChange,
   onViewDetails,
+  actionLabel = 'View Details',
   emptyTitle = 'No log sets found.',
   emptySubtitle = 'Upload security logs in Log Analysis to create a Log Set.',
 }) {
@@ -133,7 +134,7 @@ function LogSetListTable({
                           onViewDetails?.(row);
                         }}
                       >
-                        View Details
+                        {actionLabel}
                       </button>
                     </td>
                   </tr>

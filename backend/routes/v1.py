@@ -11,6 +11,7 @@ from werkzeug.exceptions import HTTPException
 from database.repositories.supabase_repository import DatabaseUnavailableError
 from middleware.auth_middleware import require_auth
 from services.alert_service import AlertService
+from services.analysis_queue_service import AnalysisQueueService
 from services.audit_service import AuditService
 from services.auth_service import (
     AuthService,
@@ -63,6 +64,7 @@ def _get_services() -> dict[str, Any]:
             "feedback": FeedbackService(),
             "dashboard": DashboardService(),
             "log_analysis": LogAnalysisService(),
+            "analysis_queue": AnalysisQueueService(),
             "log_set": LogSetService(),
             "threat_detection": ThreatDetectionService(),
             "risk_assessment": RiskAssessmentService(),
@@ -585,6 +587,51 @@ def finalize_log_set_route(log_set_id: str):
     return jsonify({"log_set": updated}), 200
 
 
+@v1_bp.route("/log-sets/<log_set_id>/investigation", methods=["PATCH"])
+@require_auth
+@_handle_service_errors
+def update_log_set_investigation_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise ValueError("Request body must be a JSON object.")
+    services = _get_services()
+    updated = services["log_set"].update_investigation(
+        log_set_id,
+        user_id,
+        status=payload.get("status"),
+        assigned_to=payload.get("assigned_to"),
+        note=payload.get("note"),
+    )
+    if updated is None:
+        raise LookupError("Log Set not found.")
+    _safe_audit(
+        services["audit"],
+        user_id=user_id,
+        action="LOG_SET_INVESTIGATION_UPDATED",
+        resource_type="log_sets",
+        resource_id=log_set_id,
+        details={
+            "status": updated.get("status"),
+            "has_note": bool(payload.get("note")),
+            "assigned_to": payload.get("assigned_to"),
+        },
+    )
+    return jsonify({"log_set": updated}), 200
+
+
+@v1_bp.route("/log-sets/<log_set_id>/activity", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def get_log_set_activity_route(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    res = services["log_set"].get_investigation_activity(log_set_id, user_id)
+    if res is None:
+        raise LookupError("Log Set not found.")
+    return jsonify(res), 200
+
+
 # ---------------------------------------------------------------------------
 # Log Analysis & Threat Detection
 # ---------------------------------------------------------------------------
@@ -688,11 +735,29 @@ def upload_log_file():
     user_id = g.current_user["user_id"]
     _upload_rate_limiter.check(f"upload:{user_id}")
     services = _get_services()
+    async_flag = str(request.args.get("async") or request.form.get("async_mode") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     if "file" in request.files:
         uploaded_file = request.files["file"]
         filename = uploaded_file.filename or ""
         raw_bytes = uploaded_file.read()
         mime_type = uploaded_file.mimetype
+        allow_dup = str(request.form.get("allow_duplicate") or "").strip().lower() in ("1", "true", "yes")
+        if async_flag:
+            result = services["analysis_queue"].enqueue_upload(
+                user_id=user_id,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                mime_type=mime_type,
+                email=g.current_user.get("email"),
+                log_set_id=request.form.get("log_set_id") or None,
+                log_set_name=request.form.get("log_set_name") or None,
+                allow_duplicate=allow_dup,
+            )
+            return jsonify(result), 202
         result = services["log_analysis"].upload_and_process(
             user_id=user_id,
             filename=filename,
@@ -701,11 +766,25 @@ def upload_log_file():
             email=g.current_user.get("email"),
             log_set_id=request.form.get("log_set_id") or None,
             log_set_name=request.form.get("log_set_name") or None,
+            allow_duplicate=allow_dup,
         )
     else:
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict) or not payload.get("storage_path"):
             raise ValueError("No file provided in multipart field 'file' or JSON 'storage_path'.")
+        allow_dup = bool(payload.get("allow_duplicate", False))
+        if async_flag or bool(payload.get("async_mode", False)):
+            result = services["analysis_queue"].enqueue_upload(
+                user_id=user_id,
+                filename=str(payload.get("filename") or _Path(str(payload["storage_path"])).name),
+                storage_path=str(payload["storage_path"]),
+                mime_type=payload.get("mime_type"),
+                email=g.current_user.get("email"),
+                log_set_id=payload.get("log_set_id") or None,
+                log_set_name=payload.get("log_set_name") or None,
+                allow_duplicate=allow_dup,
+            )
+            return jsonify(result), 202
         result = services["log_analysis"].process_from_storage(
             user_id=user_id,
             storage_path=str(payload["storage_path"]),
@@ -714,6 +793,7 @@ def upload_log_file():
             email=g.current_user.get("email"),
             log_set_id=payload.get("log_set_id") or None,
             log_set_name=payload.get("log_set_name") or None,
+            allow_duplicate=allow_dup,
         )
     job = result["job"]
     _safe_audit(
@@ -737,7 +817,7 @@ def upload_log_file():
 @_handle_service_errors
 def get_sample_logs():
     services = _get_services()
-    sample = services["log_analysis"].build_sample_csv(max_rows=20)
+    sample = services["log_analysis"].build_sample_csv(max_rows=50)
     return jsonify(sample), 200
 
 
@@ -815,6 +895,34 @@ def download_log_job_file(job_id: str):
     return send_file(content, as_attachment=True, download_name=original_name)
 
 
+@v1_bp.route("/logs/jobs/<job_id>/status", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def get_log_job_status(job_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    status_res = services["analysis_queue"].get_job_status(job_id=job_id, user_id=user_id)
+    if status_res is None:
+        raise LookupError(f"Log analysis job '{job_id}' not found")
+    return jsonify(status_res), 200
+
+
+@v1_bp.route("/logs/jobs/<job_id>/process", methods=["POST"])
+@require_auth
+@_handle_service_errors
+def process_queued_log_job(job_id: str):
+    user_id = g.current_user["user_id"]
+    services = _get_services()
+    status_res = services["analysis_queue"].get_job_status(job_id=job_id, user_id=user_id)
+    if status_res is None:
+        raise LookupError(f"Log analysis job '{job_id}' not found")
+    task = status_res.get("task")
+    if not task:
+        raise LookupError(f"No queue task found for job '{job_id}'")
+    result = services["analysis_queue"].process_task(str(task["id"]), user_id=user_id, worker_id="http-trigger")
+    return jsonify(result), 200
+
+
 @v1_bp.route("/threat-detection/summary", methods=["GET"])
 @require_auth
 @_handle_service_errors
@@ -876,15 +984,26 @@ def get_threat_detection_result_details(detection_id: str):
 @_handle_service_errors
 def run_threat_detection():
     user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True) or {}
+    log_set_id = str(payload.get("log_set_id") or "").strip() or None
+    analysis_job_id = str(payload.get("analysis_job_id") or "").strip() or None
+    include_ti = bool(payload.get("include_threat_intelligence", False))
     _detection_rate_limiter.check(f"detect:{user_id}")
     services = _get_services()
-    result = services["threat_detection"].run_detection(user_id)
+    result = services["threat_detection"].run_detection(
+        user_id,
+        log_set_id=log_set_id,
+        analysis_job_id=analysis_job_id,
+        include_threat_intelligence=include_ti,
+    )
     _safe_audit(
         services["audit"],
         user_id=user_id,
         action="RUN_THREAT_DETECTION",
         resource_type="detection_alerts",
         details={
+            "log_set_id": log_set_id,
+            "analysis_job_id": analysis_job_id,
             "status": result.get("status"),
             "new_detections": result.get("new_detections", 0),
             "skipped_duplicates": result.get("skipped_duplicates", 0),
@@ -1232,6 +1351,56 @@ def bulk_recommendation_action():
             "succeeded_count": result["succeeded_count"],
             "failed_count": result["failed_count"],
         },
+    )
+    return jsonify(result), 200
+
+
+@v1_bp.route("/recommendations/log-sets/<log_set_id>/grouped", methods=["GET"])
+@require_auth
+@_handle_service_errors
+def list_grouped_recommendations(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    search = request.args.get("q", "")
+    priority = request.args.get("priority", "ALL")
+    status = request.args.get("status", "ALL")
+    services = _get_services()
+    return (
+        jsonify(
+            services["recommendation"].list_grouped_for_log_set(
+                user_id=user_id,
+                log_set_id=log_set_id,
+                search=search,
+                priority=priority,
+                status=status,
+            )
+        ),
+        200,
+    )
+
+
+@v1_bp.route("/recommendations/log-sets/<log_set_id>/group-status", methods=["PATCH"])
+@require_auth
+@_handle_service_errors
+def update_grouped_recommendation_status(log_set_id: str):
+    user_id = g.current_user["user_id"]
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not payload.get("status"):
+        raise ValueError("'status' is required in JSON body")
+    services = _get_services()
+    result = services["recommendation"].update_grouped_status(
+        user_id=user_id,
+        log_set_id=log_set_id,
+        recommendation_ids=payload.get("recommendation_ids") or [],
+        status=str(payload["status"]),
+        analyst_notes=payload.get("analyst_notes"),
+    )
+    _safe_audit(
+        services["audit"],
+        user_id=user_id,
+        action=f"LOG_SET_RECOMMENDATION_{result['status']}",
+        resource_type="log_sets",
+        resource_id=log_set_id,
+        details={"succeeded_count": result["succeeded_count"], "status": result["status"]},
     )
     return jsonify(result), 200
 

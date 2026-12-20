@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 # Documentation & benchmarking ranges (RFC 5737, RFC 3849, RFC 2544, RFC 6598 CGNAT)
 _NON_PUBLIC_V4_NETWORKS = (
@@ -155,3 +156,132 @@ def extract_unique_ips_from_text(text: str | None) -> list[str]:
             seen_set.add(normalized)
             seen.append(normalized)
     return seen
+
+
+_HASH_RE = re.compile(r"^[A-Fa-f0-9]{32}$|^[A-Fa-f0-9]{40}$|^[A-Fa-f0-9]{64}$")
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
+)
+
+
+@dataclass(frozen=True)
+class IndicatorValidationResult:
+    raw_input: str
+    indicator_type: str  # ip | domain | url | hash | unknown
+    normalized_value: str | None
+    is_eligible: bool
+    status: str  # ELIGIBLE | INVALID_INDICATOR | SKIPPED_PRIVATE_IP | SKIPPED_RESERVED_IP
+    reason: str
+
+
+def validate_indicator(raw_input: str | None, preferred_type: str | None = None) -> IndicatorValidationResult:
+    """Validate and classify an IP, domain, URL, or file hash (MD5/SHA-1/SHA-256)."""
+    raw = str(raw_input or "").strip()
+    if not raw:
+        return IndicatorValidationResult(
+            raw_input=raw,
+            indicator_type="unknown",
+            normalized_value=None,
+            is_eligible=False,
+            status="INVALID_INDICATOR",
+            reason="Indicator value cannot be empty.",
+        )
+
+    pref = str(preferred_type or "").strip().lower()
+
+    # 1. IPv4 / IPv6
+    if pref in ("", "ip"):
+        ip_res = validate_public_ip(raw)
+        if ip_res.status != "INVALID_IP":
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="ip",
+                normalized_value=ip_res.normalized_ip,
+                is_eligible=ip_res.is_eligible,
+                status=ip_res.status,
+                reason=ip_res.reason,
+            )
+        if pref == "ip":
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="ip",
+                normalized_value=None,
+                is_eligible=False,
+                status="INVALID_INDICATOR",
+                reason=ip_res.reason,
+            )
+
+    # 2. File Hash (MD5 / SHA-1 / SHA-256)
+    if pref in ("", "hash"):
+        if _HASH_RE.fullmatch(raw):
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="hash",
+                normalized_value=raw.lower(),
+                is_eligible=True,
+                status="ELIGIBLE",
+                reason="Valid MD5/SHA-1/SHA-256 file hash.",
+            )
+        if pref == "hash":
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="hash",
+                normalized_value=None,
+                is_eligible=False,
+                status="INVALID_INDICATOR",
+                reason="Invalid file hash. Provide a 32-char MD5, 40-char SHA-1, or 64-char SHA-256 hash.",
+            )
+
+    # 3. URL (http:// or https://)
+    if pref in ("", "url"):
+        if raw.lower().startswith(("http://", "https://")):
+            parsed = urlparse(raw)
+            if parsed.scheme in ("http", "https") and parsed.netloc and " " not in raw:
+                return IndicatorValidationResult(
+                    raw_input=raw,
+                    indicator_type="url",
+                    normalized_value=raw,
+                    is_eligible=True,
+                    status="ELIGIBLE",
+                    reason="Valid HTTP/HTTPS URL indicator.",
+                )
+        if pref == "url":
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="url",
+                normalized_value=None,
+                is_eligible=False,
+                status="INVALID_INDICATOR",
+                reason="Invalid URL. Include http:// or https:// with a valid host.",
+            )
+
+    # 4. Domain
+    if pref in ("", "domain"):
+        candidate = raw.lower().rstrip(".")
+        if _DOMAIN_RE.fullmatch(candidate):
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="domain",
+                normalized_value=candidate,
+                is_eligible=True,
+                status="ELIGIBLE",
+                reason="Valid domain name indicator.",
+            )
+        if pref == "domain":
+            return IndicatorValidationResult(
+                raw_input=raw,
+                indicator_type="domain",
+                normalized_value=None,
+                is_eligible=False,
+                status="INVALID_INDICATOR",
+                reason="Invalid domain name format.",
+            )
+
+    return IndicatorValidationResult(
+        raw_input=raw,
+        indicator_type="unknown",
+        normalized_value=None,
+        is_eligible=False,
+        status="INVALID_INDICATOR",
+        reason="Unsupported indicator format. Enter a valid IPv4/IPv6, domain, http(s) URL, or MD5/SHA-1/SHA-256 hash.",
+    )

@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import uuid
 
-from database.repositories.supabase_repository import SupabaseRepository
+from database.repositories.supabase_repository import SupabaseRepository, fetch_all_user_rows
 from services.profile_service import ProfileService
 from services.storage_service import LOG_UPLOADS_BUCKET, StorageService
 
@@ -98,50 +99,33 @@ class LogSetService:
         offset: int = 0,
     ) -> dict[str, Any]:
         """Return one aggregated summary row per Log Set for SOC module listings."""
-        log_sets = self.repo.list_for_user(
+        log_sets = fetch_all_user_rows(
+            self.repo,
             "log_sets",
             user_id,
             order_by="created_at",
             desc=(sort != "oldest"),
-            limit=500,
-            offset=0,
         )
-        list_cols = getattr(self.repo, "list_columns_for_user", None)
-        if callable(list_cols):
-            alerts = list_cols(
-                "detection_alerts",
-                user_id,
-                "id,log_set_id,risk_level,detection_status,random_forest_suspicion_score",
-                limit=5000,
-                offset=0,
-            )
-            recs = list_cols(
-                "security_recommendations",
-                user_id,
-                "id,log_set_id,risk_level,recommendation_priority,workflow_status",
-                limit=5000,
-                offset=0,
-            )
-            ti_lookups = list_cols(
-                "threat_intelligence_lookups",
-                user_id,
-                "id,log_set_id,verdict,queried_at,updated_at,virustotal_result,abuseipdb_result",
-                order_by="queried_at",
-                desc=True,
-                limit=5000,
-                offset=0,
-            )
-        else:
-            alerts = self.repo.list_for_user("detection_alerts", user_id, limit=5000, offset=0)
-            recs = self.repo.list_for_user("security_recommendations", user_id, limit=5000, offset=0)
-            ti_lookups = self.repo.list_for_user(
-                "threat_intelligence_lookups",
-                user_id,
-                order_by="queried_at",
-                desc=True,
-                limit=5000,
-                offset=0,
-            )
+        alerts = fetch_all_user_rows(
+            self.repo,
+            "detection_alerts",
+            user_id,
+            columns="id,log_set_id,risk_level,detection_status,random_forest_suspicion_score",
+        )
+        recs = fetch_all_user_rows(
+            self.repo,
+            "security_recommendations",
+            user_id,
+            columns="id,log_set_id,risk_level,recommendation_priority,workflow_status",
+        )
+        ti_lookups = fetch_all_user_rows(
+            self.repo,
+            "threat_intelligence_lookups",
+            user_id,
+            columns="id,log_set_id,verdict,queried_at,updated_at,virustotal_result,abuseipdb_result",
+            order_by="queried_at",
+            desc=True,
+        )
 
         alerts_by_set: dict[str, list[dict[str, Any]]] = {}
         for a in alerts:
@@ -189,17 +173,18 @@ class LogSetService:
                 if str(a.get("detection_status") or "").upper() == "SUSPICIOUS":
                     threat_count += 1
                 try:
-                    rf = float(a.get("random_forest_suspicion_score") or 0.0)
-                    if rf > max_rf:
-                        max_rf = rf
+                    if a.get("composite_risk_score") is not None:
+                        ev_score = float(a["composite_risk_score"])
+                    else:
+                        ev_score = round(float(a.get("random_forest_suspicion_score") or 0.0) * 100.0, 1)
+                    if ev_score > max_rf:
+                        max_rf = ev_score
                 except (TypeError, ValueError):
                     pass
 
             risk_score = float(ls.get("set_risk_score") or 0.0)
             if risk_score == 0.0 and ls_alerts:
-                risk_score = round(min(100.0, max_rf * 100.0), 1)
-                if risk_score == 0.0 and (sev_counts["CRITICAL"] + sev_counts["HIGH"]) > 0:
-                    risk_score = 90.0 if sev_counts["CRITICAL"] > 0 else 75.0
+                risk_score = round(min(100.0, max_rf), 1)
 
             td_status = "Threats Detected" if threat_count > 0 else ("Clean" if ls_alerts else "Pending")
 
@@ -234,7 +219,7 @@ class LogSetService:
                 prio = str(r.get("risk_level") or r.get("recommendation_priority") or "LOW").upper()
                 if prio in rec_counts:
                     rec_counts[prio] += 1
-                if str(r.get("workflow_status") or "PENDING").upper() in ("PENDING", "IN_PROGRESS"):
+                if str(r.get("workflow_status") or r.get("analyst_status") or "PENDING").upper() in ("PENDING", "PENDING_REVIEW", "IN_PROGRESS"):
                     rec_pending += 1
 
             ls_status = str(ls.get("status") or "COMPLETED").upper()
@@ -399,7 +384,8 @@ class LogSetService:
         risk_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
         suspicious_count = 0
         highest_risk = "LOW"
-        max_suspicion = 0.0
+        max_event_risk = 0.0
+        sum_event_risk = 0.0
 
         for alert in alerts:
             level = str(alert.get("risk_level") or "LOW").upper()
@@ -410,24 +396,23 @@ class LogSetService:
             if str(alert.get("detection_status") or "").upper() == "SUSPICIOUS":
                 suspicious_count += 1
             try:
-                score = float(alert.get("random_forest_suspicion_score") or 0.0)
-                if score > max_suspicion:
-                    max_suspicion = score
+                if alert.get("composite_risk_score") is not None:
+                    score = float(alert["composite_risk_score"])
+                else:
+                    score = round(float(alert.get("random_forest_suspicion_score") or 0.0) * 100.0, 1)
+                sum_event_risk += score
+                if score > max_event_risk:
+                    max_event_risk = score
             except (TypeError, ValueError):
                 pass
 
         normal_count = max(0, total_records - suspicious_count - failed_records)
         suspicious_rate = round((suspicious_count / total_records) * 100.0, 2) if total_records > 0 else 0.0
 
-        # Deterministic set-level risk score (0-100) derived strictly from observed alert scores & counts
+        # Deterministic Log Set peak composite risk score (0-100), without arbitrary 75/90 fallbacks
         high_or_crit = risk_counts["CRITICAL"] + risk_counts["HIGH"]
-        if suspicious_count == 0 and high_or_crit == 0:
-            set_risk_score = 0.0
-        else:
-            base_score = min(100.0, round(max_suspicion * 100.0, 2))
-            if base_score == 0.0 and high_or_crit > 0:
-                base_score = 75.0 if risk_counts["CRITICAL"] == 0 else 90.0
-            set_risk_score = base_score
+        set_risk_score = min(100.0, round(max_event_risk, 1)) if alerts else 0.0
+        avg_risk_score = round(sum_event_risk / len(alerts), 1) if alerts else 0.0
 
         sources = sorted({str(j.get("source_label") or "").strip() for j in jobs if j.get("source_label")})
         source_summary = ", ".join(sources[:5]) if sources else existing.get("source_summary", "")
@@ -456,6 +441,8 @@ class LogSetService:
                 "suspicious_rate": suspicious_rate,
                 "total_alerts": len(alerts),
                 "high_and_critical_alerts": high_or_crit,
+                "avg_event_risk_score": avg_risk_score,
+                "risk_methodology_version": "v2.0.0",
             },
         }
         return self.repo.update_for_user("log_sets", log_set_id, user_id, updates)
@@ -516,4 +503,76 @@ class LogSetService:
                 "recommendations": len(recommendations),
                 "threat_intel_lookups": len(ti_lookups),
             },
+        }
+
+    def update_investigation(
+        self,
+        log_set_id: str,
+        user_id: str,
+        *,
+        status: str | None = None,
+        assigned_to: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update Log Set investigation status, assignment, and notes without creating per-event action records."""
+        existing = self.get_log_set(log_set_id, user_id)
+        if existing is None:
+            return None
+
+        valid_statuses = ("ACTIVE", "PROCESSING", "IN_PROGRESS", "CONTAINED", "RESOLVED", "CLOSED", "COMPLETED")
+        summary = dict(existing.get("set_risk_summary") or {})
+        inv = dict(summary.get("investigation") or {})
+        notes = list(inv.get("notes") or [])
+
+        updates: dict[str, Any] = {}
+        if status is not None and str(status).strip():
+            norm_status = str(status).strip().upper()
+            if norm_status not in valid_statuses:
+                raise ValueError(f"Log Set investigation status must be one of {valid_statuses}.")
+            updates["status"] = norm_status
+            inv["status"] = norm_status
+
+        if assigned_to is not None:
+            inv["assigned_to"] = str(assigned_to).strip() or None
+
+        if note is not None and str(note).strip():
+            prof = self.repo.get_by_id_for_user("profiles", user_id, user_id, id_col="id", user_col="id")
+            author = (prof or {}).get("full_name") or (prof or {}).get("email") or "SOC Analyst"
+            notes.insert(
+                0,
+                {
+                    "id": str(uuid.uuid4()),
+                    "author": author,
+                    "note": str(note).strip(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            inv["notes"] = notes[:100]
+
+        summary["investigation"] = inv
+        updates["set_risk_summary"] = summary
+        return self.repo.update_for_user("log_sets", log_set_id, user_id, updates)
+
+    def get_investigation_activity(self, log_set_id: str, user_id: str) -> dict[str, Any] | None:
+        """Return Log Set-level investigation status, notes, assignment, and audit history."""
+        existing = self.get_log_set(log_set_id, user_id)
+        if existing is None:
+            return None
+        summary = dict(existing.get("set_risk_summary") or {})
+        inv = dict(summary.get("investigation") or {})
+        try:
+            all_audits = fetch_all_user_rows(self.repo, "audit_logs", user_id, order_by="created_at", desc=True)
+            ls_activity = [
+                a
+                for a in all_audits
+                if a.get("resource_type") == "log_sets" and str(a.get("resource_id") or "") == str(log_set_id)
+            ]
+        except Exception:
+            ls_activity = []
+        return {
+            "log_set_id": log_set_id,
+            "status": existing.get("status") or "ACTIVE",
+            "assigned_to": inv.get("assigned_to"),
+            "notes": inv.get("notes") or [],
+            "activity": ls_activity[:50],
         }
