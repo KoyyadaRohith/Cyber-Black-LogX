@@ -247,34 +247,14 @@ function IncidentDetailsView({ incidentId, onBack }) {
             <div className="col-6 col-md-3 col-xl-3">
               <div className="cbl-dash-card h-100 py-3">
                 <div className="small text-secondary fw-semibold">
-                  Assigned Analyst
+                  Review Status
                 </div>
-                <div className="d-flex align-items-center justify-content-between gap-2 mt-2">
-                  <span className="fw-bold small text-truncate">
-                    {inc.assigned_analyst}
-                  </span>
-                  {user?.id ? (
-                    inc.assigned_to === user.id ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-link p-0 text-decoration-none small"
-                        onClick={() => handleAssignment(null)}
-                        disabled={saving}
-                      >
-                        Unassign
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-link p-0 text-decoration-none small d-inline-flex align-items-center gap-1"
-                        onClick={() => handleAssignment(user.id)}
-                        disabled={saving}
-                      >
-                        <UserCheck size={13} />
-                        <span>Assign to Me</span>
-                      </button>
-                    )
-                  ) : null}
+                <div
+                  className={`fw-bold mt-2 ${
+                    inc.status === 'OPEN' || !inc.status_label ? 'text-success' : ''
+                  }`}
+                >
+                  {inc.status === 'OPEN' ? 'Pending' : inc.status_label || 'Pending'}
                 </div>
               </div>
             </div>
@@ -459,17 +439,6 @@ function IncidentDetailsView({ incidentId, onBack }) {
                     No automated behavioral evidence items recorded on source alert.
                   </p>
                 )}
-
-                {details?.parsed_log_record?.raw_content ? (
-                  <div>
-                    <div className="small text-secondary fw-semibold mb-1">
-                      Original Parsed Log Record
-                    </div>
-                    <pre className="cbl-log-raw-box mb-0">
-                      {details.parsed_log_record.raw_content}
-                    </pre>
-                  </div>
-                ) : null}
               </div>
             </div>
 

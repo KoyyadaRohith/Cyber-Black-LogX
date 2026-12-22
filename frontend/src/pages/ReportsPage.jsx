@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -58,7 +58,7 @@ function triggerBlobDownload(blob, filename) {
 
 function ReportsPage() {
   const { settings } = useSettings();
-  const { activeLogSetId, logSets } = useLogSet();
+  const { activeLogSetId, logSets, refreshLogSets } = useLogSet();
   const [previewReportId, setPreviewReportId] = useState(null);
 
   const [summary, setSummary] = useState(null);
@@ -80,15 +80,65 @@ function ReportsPage() {
   );
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
-  const [exportFormat, setExportFormat] = useState(
-    () => settings?.application?.default_report_format || 'PDF'
-  );
+  const [exportFormat, setExportFormat] = useState('PDF');
   const [scopeLogSetId, setScopeLogSetId] = useState(() => activeLogSetId || '');
   const [classificationFilter, setClassificationFilter] = useState('ALL');
   const [severityFilter, setSeverityFilter] = useState('ALL');
   const [detectionStatusFilter, setDetectionStatusFilter] = useState('ALL');
   const [incidentStatusFilter, setIncidentStatusFilter] = useState('ALL');
   const [formError, setFormError] = useState('');
+
+  const dateFilteredLogSets = useMemo(() => {
+    const items = logSets || [];
+    if (!items.length) return [];
+    const nowMs = Date.now();
+    let startMs = null;
+    let endMs = null;
+
+    if (dateRange === '24h') {
+      startMs = nowMs - 24 * 60 * 60 * 1000;
+      endMs = nowMs;
+    } else if (dateRange === '7d') {
+      startMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+      endMs = nowMs;
+    } else if (dateRange === '30d') {
+      startMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+      endMs = nowMs;
+    } else if (dateRange === 'custom') {
+      if (startDate) {
+        const s = new Date(`${startDate}T00:00:00`);
+        if (!Number.isNaN(s.getTime())) startMs = s.getTime();
+      }
+      if (endDate) {
+        const e = new Date(`${endDate}T23:59:59.999`);
+        if (!Number.isNaN(e.getTime())) endMs = e.getTime();
+      }
+    }
+
+    if (startMs === null && endMs === null) return items;
+    return items.filter((ls) => {
+      const rawTs = ls.created_at || ls.updated_at || ls.analysis_date;
+      if (!rawTs) return true;
+      const ts = new Date(rawTs).getTime();
+      if (Number.isNaN(ts)) return true;
+      if (startMs !== null && ts < startMs) return false;
+      if (endMs !== null && ts > endMs) return false;
+      return true;
+    });
+  }, [logSets, dateRange, startDate, endDate]);
+
+  useEffect(() => {
+    if (
+      scopeLogSetId &&
+      !dateFilteredLogSets.some((ls) => String(ls.id) === String(scopeLogSetId))
+    ) {
+      setScopeLogSetId('');
+    }
+  }, [dateFilteredLogSets, scopeLogSetId]);
+
+  useEffect(() => {
+    refreshLogSets();
+  }, [refreshLogSets]);
 
   useEffect(() => {
     setScopeLogSetId(activeLogSetId || '');
@@ -98,13 +148,7 @@ function ReportsPage() {
     if (settings?.application?.default_report_range) {
       setDateRange(settings.application.default_report_range);
     }
-    if (settings?.application?.default_report_format) {
-      setExportFormat(settings.application.default_report_format);
-    }
-  }, [
-    settings?.application?.default_report_range,
-    settings?.application?.default_report_format,
-  ]);
+  }, [settings?.application?.default_report_range]);
 
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [page, setPage] = useState(0);
@@ -200,9 +244,6 @@ function ReportsPage() {
       });
       await Promise.all([loadSummary(), loadReports()]);
       setStatusMessage('Security report generated successfully.');
-      if (res?.report?.id) {
-        setPreviewReportId(res.report.id);
-      }
     } catch (err) {
       setFormError(
         err?.response?.data?.detail ||
@@ -460,7 +501,6 @@ function ReportsPage() {
               onChange={(e) => setExportFormat(e.target.value)}
             >
               <option value="PDF">PDF</option>
-              <option value="CSV">CSV</option>
             </select>
           </div>
 
@@ -485,7 +525,7 @@ function ReportsPage() {
               onChange={(e) => setScopeLogSetId(e.target.value)}
             >
               <option value="">All Log Sets</option>
-              {(logSets || []).map((ls) => (
+              {dateFilteredLogSets.map((ls) => (
                 <option key={ls.id} value={ls.id}>
                   {ls.name}
                 </option>
@@ -558,7 +598,7 @@ function ReportsPage() {
                     <th>Report ID</th>
                     <th>Report Name</th>
                     <th>Type</th>
-                    <th>Period</th>
+                    <th>Date Range</th>
                     <th>Format</th>
                     <th>Status</th>
                     <th>Generated</th>
@@ -600,7 +640,7 @@ function ReportsPage() {
                             onClick={() => setPreviewReportId(rpt.id)}
                           >
                             <Eye size={14} />
-                            <span>Preview</span>
+                            <span>Open</span>
                           </button>
                           <button
                             type="button"

@@ -768,16 +768,6 @@ function LogAnalysisPage() {
               <option value="newest">Newest First</option>
               <option value="oldest">Oldest First</option>
             </select>
-
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-              onClick={() => loadJobs()}
-              disabled={loadingJobs}
-            >
-              <RefreshCw size={14} />
-              <span>Refresh</span>
-            </button>
           </div>
         </div>
 

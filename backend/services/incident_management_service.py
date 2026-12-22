@@ -292,36 +292,75 @@ class IncidentManagementService:
 
     def create_incident(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         alert_id = payload.get("source_alert_id") or payload.get("alert_id")
-        if not alert_id:
-            raise ValueError("source_alert_id (or alert_id) is required to create an incident.")
+        log_set_id = payload.get("log_set_id")
+        if not alert_id and not log_set_id:
+            raise ValueError("log_set_id or source_alert_id is required to create an incident.")
 
-        alert = self.repo.get_by_id_for_user("detection_alerts", str(alert_id), user_id)
-        if alert is None:
-            raise LookupError("Referenced alert not found for current user.")
+        alert = None
+        log_set = None
+        if log_set_id and not alert_id:
+            log_set = self.repo.get_by_id_for_user("log_sets", str(log_set_id), user_id)
+            if log_set is None:
+                raise LookupError("Referenced Log Set not found for current user.")
+            existing_set_inc = self.repo.list_for_user(
+                "incidents",
+                user_id,
+                filters={"log_set_id": str(log_set_id)},
+                limit=1,
+            )
+            if existing_set_inc:
+                raise ConflictError("An incident already exists for this Log Set.")
+            set_alerts = self.repo.list_for_user(
+                "detection_alerts",
+                user_id,
+                filters={"log_set_id": str(log_set_id)},
+                limit=100,
+            )
+            rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+            if set_alerts:
+                set_alerts.sort(
+                    key=lambda a: rank.get(str(a.get("risk_level") or "LOW").upper(), 0),
+                    reverse=True,
+                )
+                alert = set_alerts[0]
+                alert_id = alert.get("id")
+        else:
+            alert = self.repo.get_by_id_for_user("detection_alerts", str(alert_id), user_id)
+            if alert is None:
+                raise LookupError("Referenced alert not found for current user.")
 
-        # Prevent duplicate incident creation for the same source alert
-        existing = self.repo.list_for_user(
-            "incidents",
-            user_id,
-            filters={"alert_id": str(alert_id)},
-            limit=1,
-        )
-        if existing:
-            raise ConflictError("An incident already exists for this source alert.")
+            # Prevent duplicate incident creation for the same source alert
+            existing = self.repo.list_for_user(
+                "incidents",
+                user_id,
+                filters={"alert_id": str(alert_id)},
+                limit=1,
+            )
+            if existing:
+                raise ConflictError("An incident already exists for this source alert.")
 
         title = (payload.get("incident_title") or "").strip()
         if not title:
-            cats = alert.get("detection_categories") or []
-            title = str(cats[0]) if cats else f"Investigation for {alert.get('external_alert_id') or alert['id']}"
+            if log_set is not None:
+                title = f"{log_set.get('name') or 'Log Set'} Investigation"
+            else:
+                cats = (alert or {}).get("detection_categories") or []
+                title = str(cats[0]) if cats else f"Investigation for {(alert or {}).get('external_alert_id') or alert_id}"
 
-        severity = str(payload.get("severity") or alert.get("risk_level") or "MEDIUM").upper()
+        raw_sev = payload.get("severity") or (log_set or {}).get("risk_level") or (alert or {}).get("risk_level") or "MEDIUM"
+        severity = str(raw_sev).upper()
         if severity not in VALID_SEVERITIES:
-            raise ValueError(f"severity must be one of {VALID_SEVERITIES}.")
+            if payload.get("severity"):
+                raise ValueError(f"severity must be one of {VALID_SEVERITIES}.")
+            severity = "MEDIUM"
 
         category = (payload.get("category") or "").strip()
         if not category:
-            cats = alert.get("detection_categories") or []
-            category = str(cats[0]) if cats else "Security Alert"
+            if log_set is not None:
+                category = str(log_set.get("source_summary") or "Log Set Investigation")
+            else:
+                cats = (alert or {}).get("detection_categories") or []
+                category = str(cats[0]) if cats else "Security Alert"
 
         assigned_to = payload.get("assigned_to") or None
         if assigned_to is not None:
@@ -332,12 +371,14 @@ class IncidentManagementService:
         initial_note = (payload.get("investigation_notes") or "").strip()
         description = (payload.get("description") or "").strip()
         if not description:
-            description = f"Created from alert {alert.get('external_alert_id') or alert['id']}."
+            if log_set is not None:
+                description = f"Created for Log Set {log_set.get('name') or log_set_id}."
+            else:
+                description = f"Created from alert {(alert or {}).get('external_alert_id') or alert_id}."
 
-        effective_log_set_id = payload.get("log_set_id") or alert.get("log_set_id")
+        effective_log_set_id = log_set_id or (alert or {}).get("log_set_id")
         inc_payload: dict[str, Any] = {
             "user_id": user_id,
-            "alert_id": str(alert_id),
             "incident_title": title,
             "description": description,
             "severity": severity,
@@ -347,16 +388,23 @@ class IncidentManagementService:
             "investigation_notes": initial_note,
             "resolution_summary": "",
         }
+        if alert_id:
+            inc_payload["alert_id"] = str(alert_id)
         if effective_log_set_id:
             inc_payload["log_set_id"] = str(effective_log_set_id)
         inc = self.repo.insert_one("incidents", inc_payload)
 
+        activity_desc = (
+            f"Incident created for Log Set {log_set.get('name') or log_set_id}."
+            if log_set is not None
+            else f"Incident created from alert {(alert or {}).get('external_alert_id') or alert_id}."
+        )
         self._record_activity(
             incident_id=inc["id"],
             user_id=user_id,
             activity_type="INCIDENT_CREATED",
             new_value="OPEN",
-            description=f"Incident created from alert {alert.get('external_alert_id') or alert['id']}.",
+            description=activity_desc,
         )
         if initial_note:
             self.repo.insert_one(

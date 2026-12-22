@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
   Clock,
-  Flame,
-  Lightbulb,
+  FileText,
+  Globe,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -74,6 +74,27 @@ function getStatusBadgeClass(status) {
   return 'is-failed';
 }
 
+async function fetchAllLogSetRecommendations(logSetId) {
+  const all = [];
+  let offset = 0;
+  const pageLimit = 100;
+  while (true) {
+    const res = await fetchRecommendationsApi({
+      log_set_id: logSetId,
+      limit: pageLimit,
+      offset,
+    });
+    const batch = res?.recommendations || [];
+    all.push(...batch);
+    const total = Number(res?.total || 0);
+    if (batch.length < pageLimit || (total > 0 && all.length >= total)) {
+      break;
+    }
+    offset += pageLimit;
+  }
+  return all;
+}
+
 function RecommendationsPage() {
   const navigate = useNavigate();
   const [selectedRecId, setSelectedRecId] = useState(null);
@@ -81,10 +102,9 @@ function RecommendationsPage() {
   const [summary, setSummary] = useState(null);
   const [distribution, setDistribution] = useState([]);
   const [recommendations, setRecommendations] = useState([]);
+  const [logSetRecs, setLogSetRecs] = useState([]);
   const [workflowSteps, setWorkflowSteps] = useState([]);
   const [totalRecommendations, setTotalRecommendations] = useState(0);
-  const [takeActionOpen, setTakeActionOpen] = useState(false);
-  const [actionStatus, setActionStatus] = useState('COMPLETED');
   const [actionNote, setActionNote] = useState('');
   const [savingAction, setSavingAction] = useState(false);
   const [lastUpdated, setLastUpdated] = useState('');
@@ -116,6 +136,106 @@ function RecommendationsPage() {
   useEffect(() => {
     setSelectedIds([]);
   }, [debouncedSearch, priorityFilter, statusFilter, page]);
+
+  useEffect(() => {
+    if (!inspectedLogSet?.id) {
+      setLogSetRecs([]);
+      return;
+    }
+    let cancelled = false;
+    fetchAllLogSetRecommendations(inspectedLogSet.id)
+      .then((items) => {
+        if (!cancelled) {
+          setLogSetRecs(items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLogSetRecs([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedLogSet?.id]);
+
+  const completeLogSetRecommendation = useMemo(() => {
+    const items = logSetRecs.length > 0 ? logSetRecs : recommendations;
+    if (!items || items.length === 0) return null;
+
+    const prioRank = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
+    let topPriority = 'LOW';
+    const statuses = new Set();
+    const titles = [];
+    const categories = [];
+    const actions = [];
+    const steps = [];
+    const prevention = [];
+    const seenTitle = new Set();
+    const seenCat = new Set();
+    const seenAct = new Set();
+    const seenStep = new Set();
+    const seenPrev = new Set();
+
+    for (const item of items) {
+      const p = String(item.priority || 'LOW').toUpperCase();
+      if ((prioRank[p] || 0) > (prioRank[topPriority] || 0)) topPriority = p;
+      if (item.status) statuses.add(String(item.status).toUpperCase());
+      if (item.title && !seenTitle.has(item.title)) {
+        seenTitle.add(item.title);
+        titles.push(item.title);
+      }
+      if (item.category && !seenCat.has(item.category)) {
+        seenCat.add(item.category);
+        categories.push(item.category);
+      }
+      for (const act of item.recommended_actions || []) {
+        if (act && !seenAct.has(act)) {
+          seenAct.add(act);
+          actions.push(act);
+        }
+      }
+      for (const st of item.investigation_steps || []) {
+        if (st && !seenStep.has(st)) {
+          seenStep.add(st);
+          steps.push(st);
+        }
+      }
+      for (const pv of item.prevention_guidance || []) {
+        if (pv && !seenPrev.has(pv)) {
+          seenPrev.add(pv);
+          prevention.push(pv);
+        }
+      }
+    }
+
+    let overallStatus = 'PENDING';
+    if (statuses.size === 1) {
+      overallStatus = Array.from(statuses)[0];
+    } else if (statuses.has('IN_PROGRESS')) {
+      overallStatus = 'IN_PROGRESS';
+    } else if (statuses.has('PENDING')) {
+      overallStatus = 'PENDING';
+    }
+
+    const statusLabelMap = {
+      PENDING: 'Pending',
+      IN_PROGRESS: 'In Progress',
+      COMPLETED: 'Completed',
+      DISMISSED: 'Dismissed',
+    };
+
+    return {
+      priority: topPriority,
+      priorityLabel: topPriority.charAt(0) + topPriority.slice(1).toLowerCase(),
+      status: overallStatus,
+      statusLabel: statusLabelMap[overallStatus] || overallStatus,
+      categories,
+      titles,
+      actions,
+      steps,
+      prevention,
+      totalFindings: items.length,
+    };
+  }, [logSetRecs, recommendations]);
 
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
@@ -264,34 +384,34 @@ function RecommendationsPage() {
 
   const summaryCards = [
     {
-      label: 'Total Recommendations',
+      label: 'Total Logs',
       value: Number(
-        summary?.total_log_sets ?? summary?.total_recommendations ?? 0
+        summary?.total_logs ?? summary?.total_recommendations ?? 0
       ).toLocaleString(),
-      sub: 'Log Sets with remediation guidance',
-      icon: Lightbulb,
+      sub: 'Analyzed log records',
+      icon: FileText,
       tone: 'is-purple',
     },
     {
-      label: 'Critical Priority',
+      label: 'Total IPs',
+      value: Number(summary?.total_ips ?? 0).toLocaleString(),
+      sub: 'Unique IP addresses',
+      icon: Globe,
+      tone: 'is-amber',
+    },
+    {
+      label: 'Critical',
       value: Number(summary?.critical_count || 0).toLocaleString(),
       sub: 'Immediate SOC escalation',
       icon: ShieldAlert,
       tone: 'is-rose',
     },
     {
-      label: 'High Priority',
-      value: Number(summary?.high_count || 0).toLocaleString(),
-      sub: 'Prompt analyst review',
-      icon: Flame,
-      tone: 'is-amber',
-    },
-    {
-      label: 'Pending Actions',
+      label: 'Pending',
       value: Number(
         summary?.pending_log_sets ?? summary?.pending_actions ?? 0
       ).toLocaleString(),
-      sub: 'Log Sets Pending or In Progress',
+      sub: 'Pending until analyst marks',
       icon: Clock,
       tone: 'is-emerald',
     },
@@ -435,120 +555,229 @@ function RecommendationsPage() {
           emptySubtitle="Upload security logs in Log Analysis to generate recommendations for a Log Set."
         />
       ) : (
-      <div className="cbl-dash-card">
-        <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
-          <div className="d-flex flex-wrap align-items-center gap-2">
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-              onClick={() => {
-                setInspectedLogSet(null);
-                setSelectedIds([]);
-                setPage(0);
-              }}
-            >
-              <ArrowLeft size={14} />
-              <span>Back to Log Sets</span>
-            </button>
-            <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name}</h2>
-            <span className="badge bg-light text-secondary border">
-              {totalRecommendations} recommendation(s)
-            </span>
-          </div>
-
+      <>
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div className="d-flex flex-wrap align-items-center gap-2">
           <button
             type="button"
-            className="btn btn-sm btn-primary fw-semibold text-nowrap"
-            disabled={recommendations.length === 0}
-            onClick={() => setTakeActionOpen((v) => !v)}
+            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+            onClick={() => {
+              setInspectedLogSet(null);
+              setSelectedIds([]);
+              setPage(0);
+            }}
           >
-            {takeActionOpen ? 'Close Action' : 'Take Action →'}
+            <ArrowLeft size={14} />
+            <span>Back to Log Sets</span>
           </button>
+          <h2 className="cbl-dash-card-title mb-0">{inspectedLogSet.name}</h2>
+          <span className="badge bg-light text-secondary border">
+            {totalRecommendations} recommendation(s)
+          </span>
         </div>
+      </div>
 
-        {takeActionOpen ? (
-          <div className="mb-3 p-3 rounded-4 border bg-light d-flex flex-wrap align-items-end gap-2">
-            <div>
-              <label className="form-label small fw-semibold mb-1">Action Status</label>
-              <select
-                className="form-select form-select-sm"
-                value={actionStatus}
-                onChange={(e) => setActionStatus(e.target.value)}
+      <div className="row g-3 align-items-start">
+        <div className="col-12 col-lg-5">
+          <div className="cbl-dash-card h-100">
+            <h2 className="cbl-dash-card-title mb-1">Recommendation Action</h2>
+            <p className="small text-secondary mb-3">
+              Apply analyst triage notes and status to the complete Log Set{' '}
+              <strong className="text-dark">{inspectedLogSet.name}</strong>.
+            </p>
+
+            <div className="mb-3">
+              <label
+                htmlFor="logset-rec-analyst-notes"
+                className="form-label small fw-semibold text-secondary"
               >
-                <option value="COMPLETED">Mark Completed</option>
-                <option value="IN_PROGRESS">Mark In Progress</option>
-                <option value="DISMISSED">Dismiss</option>
-              </select>
-            </div>
-            <div className="flex-grow-1" style={{ minWidth: '220px' }}>
-              <label className="form-label small fw-semibold mb-1">
-                Analyst Note (Optional)
+                Analyst Notes
               </label>
-              <input
-                type="text"
+              <textarea
+                id="logset-rec-analyst-notes"
                 className="form-control form-control-sm"
-                placeholder="Document remediation or review note..."
+                rows={4}
+                placeholder="Record triage notes or mitigation outcome for this Log Set..."
                 value={actionNote}
                 onChange={(e) => setActionNote(e.target.value)}
               />
             </div>
-            <div className="d-flex gap-2">
-              <button
-                type="button"
-                className="btn btn-sm btn-primary fw-semibold"
-                disabled={savingAction}
-                onClick={async () => {
-                  if (!inspectedLogSet?.id || savingAction) return;
-                  setSavingAction(true);
-                  setErrorMessage('');
-                  try {
-                    const allRes = await fetchRecommendationsApi({
-                      log_set_id: inspectedLogSet.id,
-                      limit: 1000,
-                      offset: 0,
-                    });
-                    const ids = (allRes?.recommendations || recommendations)
-                      .map((r) => r.id)
-                      .filter(Boolean);
-                    if (ids.length > 0) {
-                      const res = await bulkRecommendationActionApi({
-                        recommendation_ids: ids,
-                        status: actionStatus,
-                        analyst_notes: actionNote.trim() || undefined,
-                      });
-                      setBulkResult(res);
-                    }
-                    setTakeActionOpen(false);
-                    setActionNote('');
-                    await Promise.all([
-                      loadOverview(),
-                      loadRecommendations(),
-                      logSetList.refresh?.(),
-                    ]);
-                  } catch (err) {
-                    setErrorMessage(
-                      err?.response?.data?.message ||
-                        err?.message ||
-                        'Failed to apply recommendation action.'
-                    );
-                  } finally {
-                    setSavingAction(false);
-                  }
-                }}
-              >
-                {savingAction ? 'Applying...' : 'Apply to Log Set'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-outline-secondary"
-                disabled={savingAction}
-                onClick={() => setTakeActionOpen(false)}
-              >
-                Cancel
-              </button>
+
+            <div className="d-flex flex-wrap gap-2">
+              {['IN_PROGRESS', 'COMPLETED', 'DISMISSED'].map((targetStatus) => {
+                const label =
+                  targetStatus === 'IN_PROGRESS'
+                    ? 'Mark as In Progress'
+                    : targetStatus === 'COMPLETED'
+                      ? 'Mark as Completed'
+                      : 'Dismiss';
+                const btnClass =
+                  targetStatus === 'COMPLETED'
+                    ? 'btn-success'
+                    : targetStatus === 'IN_PROGRESS'
+                      ? 'btn-outline-primary'
+                      : 'btn-outline-secondary';
+                return (
+                  <button
+                    key={targetStatus}
+                    type="button"
+                    className={`btn btn-sm ${btnClass}`}
+                    disabled={savingAction || totalRecommendations === 0}
+                    onClick={async () => {
+                      if (!inspectedLogSet?.id || savingAction) return;
+                      setSavingAction(true);
+                      setErrorMessage('');
+                      try {
+                        const allItems = await fetchAllLogSetRecommendations(
+                          inspectedLogSet.id
+                        );
+                        const ids = (allItems.length > 0 ? allItems : recommendations)
+                          .map((r) => r.id)
+                          .filter(Boolean);
+                        if (ids.length > 0) {
+                          let lastRes = null;
+                          let totalSucceeded = 0;
+                          let totalFailed = 0;
+                          for (let i = 0; i < ids.length; i += 500) {
+                            const chunk = ids.slice(i, i + 500);
+                            const res = await bulkRecommendationActionApi({
+                              recommendation_ids: chunk,
+                              status: targetStatus,
+                              analyst_notes: actionNote.trim() || undefined,
+                            });
+                            lastRes = res;
+                            totalSucceeded += Number(res?.succeeded_count || 0);
+                            totalFailed += Number(res?.failed_count || 0);
+                          }
+                          if (lastRes) {
+                            setBulkResult({
+                              ...lastRes,
+                              succeeded_count: totalSucceeded,
+                              failed_count: totalFailed,
+                            });
+                          }
+                        }
+                        setActionNote('');
+                        const refreshedAll = await fetchAllLogSetRecommendations(
+                          inspectedLogSet.id
+                        );
+                        setLogSetRecs(refreshedAll);
+                        await Promise.all([
+                          loadOverview(),
+                          loadRecommendations(),
+                          logSetList.refresh?.(),
+                        ]);
+                      } catch (err) {
+                        setErrorMessage(
+                          err?.response?.data?.message ||
+                            err?.message ||
+                            'Failed to apply recommendation action.'
+                        );
+                      } finally {
+                        setSavingAction(false);
+                      }
+                    }}
+                  >
+                    {savingAction ? 'Updating...' : label}
+                  </button>
+                );
+              })}
             </div>
           </div>
-        ) : null}
+
+          <div className="cbl-dash-card mt-3">
+            <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+              <h2 className="cbl-dash-card-title mb-0">
+                Complete Log Set Recommendation
+              </h2>
+              {completeLogSetRecommendation ? (
+                <div className="d-flex align-items-center gap-1">
+                  <span
+                    className={`cbl-dash-severity-pill ${getPriorityBadgeClass(
+                      completeLogSetRecommendation.priority
+                    )}`}
+                  >
+                    {completeLogSetRecommendation.priorityLabel}
+                  </span>
+                  <span
+                    className={`cbl-dash-severity-pill ${getStatusBadgeClass(
+                      completeLogSetRecommendation.status
+                    )}`}
+                  >
+                    {completeLogSetRecommendation.statusLabel}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+
+            {!completeLogSetRecommendation ? (
+              <p className="small text-secondary mb-0">
+                No recommendations generated for this Log Set yet.
+              </p>
+            ) : (
+              <>
+                <p className="small text-secondary mb-3">
+                  Consolidated guidance across{' '}
+                  <strong>{completeLogSetRecommendation.totalFindings}</strong>{' '}
+                  detected event(s) in{' '}
+                  <strong className="text-dark">{inspectedLogSet.name}</strong>
+                  {completeLogSetRecommendation.categories.length > 0
+                    ? ` (${completeLogSetRecommendation.categories.join(', ')})`
+                    : ''}
+                  .
+                </p>
+
+                {completeLogSetRecommendation.actions.length > 0 ? (
+                  <div className="mb-3">
+                    <h3 className="small fw-bold text-secondary text-uppercase mb-2">
+                      Recommended Actions
+                    </h3>
+                    <ol className="small ps-3 mb-0 d-flex flex-column gap-1">
+                      {completeLogSetRecommendation.actions.map((act, idx) => (
+                        <li key={idx}>{act}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : null}
+
+                {completeLogSetRecommendation.steps.length > 0 ? (
+                  <div className="mb-3">
+                    <h3 className="small fw-bold text-secondary text-uppercase mb-2">
+                      Investigation Steps
+                    </h3>
+                    <ol className="small ps-3 mb-0 d-flex flex-column gap-1 text-secondary">
+                      {completeLogSetRecommendation.steps.map((step, idx) => (
+                        <li key={idx}>{step}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : null}
+
+                {completeLogSetRecommendation.prevention.length > 0 ? (
+                  <div>
+                    <h3 className="small fw-bold text-secondary text-uppercase mb-2">
+                      Prevention Guidance
+                    </h3>
+                    <ul className="small ps-3 mb-0 d-flex flex-column gap-1 text-secondary">
+                      {completeLogSetRecommendation.prevention.map((pv, idx) => (
+                        <li key={idx}>{pv}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="col-12 col-lg-7">
+          <div className="cbl-dash-card">
+            <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+              <h2 className="cbl-dash-card-title mb-0">Logs in {inspectedLogSet.name}</h2>
+              <span className="small text-secondary">
+                {totalRecommendations} flagged log(s)
+              </span>
+            </div>
 
         <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
           <div className="cbl-log-filter-search" style={{ minWidth: '220px' }}>
@@ -618,16 +847,6 @@ function RecommendationsPage() {
               <option value="created_at:desc">Newest First</option>
               <option value="created_at:asc">Oldest First</option>
             </select>
-
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-              onClick={() => loadRecommendations()}
-              disabled={loadingList}
-            >
-              <RefreshCw size={14} />
-              <span>Refresh</span>
-            </button>
           </div>
         </div>
 
@@ -716,12 +935,12 @@ function RecommendationsPage() {
               <table className="cbl-dash-table">
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Recommendation Title</th>
-                    <th>Related Event</th>
-                    <th>Priority</th>
+                    <th>Source IP</th>
+                    <th>Log Activity</th>
+                    <th>Severity</th>
                     <th>Category</th>
-                    <th>Created</th>
+                    <th>Log File</th>
+                    <th>Timestamp</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -734,13 +953,10 @@ function RecommendationsPage() {
                       style={{ cursor: 'pointer' }}
                       onClick={() => setSelectedRecId(item.id)}
                     >
-                      <td className="small text-secondary text-nowrap">
-                        {item.recommendation_id || item.id}
+                      <td className="small fw-semibold text-nowrap">
+                        {item.source_ip || '—'}
                       </td>
-                      <td className="fw-semibold">{item.title}</td>
-                      <td className="small text-secondary">
-                        {item.related_event || '—'}
-                      </td>
+                      <td className="small">{item.related_event || '—'}</td>
                       <td>
                         <span
                           className={`cbl-dash-severity-pill ${getPriorityBadgeClass(
@@ -751,8 +967,11 @@ function RecommendationsPage() {
                         </span>
                       </td>
                       <td className="small text-secondary">{item.category}</td>
+                      <td className="small text-secondary">
+                        {item.source_log_file || inspectedLogSet.name}
+                      </td>
                       <td className="text-nowrap small">
-                        {formatCreatedDate(item.created_at)}
+                        {item.model_findings?.event_timestamp || formatCreatedDate(item.created_at)}
                       </td>
                       <td>
                         <button
@@ -802,7 +1021,10 @@ function RecommendationsPage() {
             </div>
           </>
         )}
+          </div>
+        </div>
       </div>
+      </>
       )}
     </div>
   );

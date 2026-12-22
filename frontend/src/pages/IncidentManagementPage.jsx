@@ -30,7 +30,7 @@ import {
   fetchIncidentsApi,
   fetchIncidentsDistributionApi,
   fetchIncidentsSummaryApi,
-  fetchThreatDetectionResultsApi,
+  fetchLogSetsOverviewApi,
 } from '../services/api';
 
 const SEVERITY_COLORS = {
@@ -94,9 +94,9 @@ function IncidentManagementPage() {
 
   // Create Incident modal state
   const [createOpen, setCreateOpen] = useState(false);
-  const [eligibleAlerts, setEligibleAlerts] = useState([]);
-  const [loadingAlerts, setLoadingAlerts] = useState(false);
-  const [selectedAlertId, setSelectedAlertId] = useState('');
+  const [eligibleLogSets, setEligibleLogSets] = useState([]);
+  const [loadingLogSets, setLoadingLogSets] = useState(false);
+  const [selectedLogSetId, setSelectedLogSetId] = useState('');
   const [incTitle, setIncTitle] = useState('');
   const [incDescription, setIncDescription] = useState('');
   const [incSeverity, setIncSeverity] = useState('HIGH');
@@ -123,8 +123,8 @@ function IncidentManagementPage() {
     } catch (err) {
       setErrorMessage(
         err?.response?.data?.detail ||
-          err?.message ||
-          'Unable to load incident summary.'
+        err?.message ||
+        'Unable to load incident summary.'
       );
     } finally {
       setLoadingOverview(false);
@@ -154,9 +154,9 @@ function IncidentManagementPage() {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       setErrorMessage(
         err?.response?.data?.detail ||
-          err?.response?.data?.message ||
-          err?.message ||
-          'Unable to load incidents.'
+        err?.response?.data?.message ||
+        err?.message ||
+        'Unable to load incidents.'
       );
     } finally {
       setLoadingList(false);
@@ -173,61 +173,66 @@ function IncidentManagementPage() {
     return () => controller.abort();
   }, [loadIncidents]);
 
+  const applyLogSetToForm = (ls) => {
+    if (!ls) return;
+    const sev = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(
+      String(ls.risk_level || '').toUpperCase()
+    )
+      ? String(ls.risk_level).toUpperCase()
+      : 'HIGH';
+    setIncTitle(`${ls.name || 'Log Set'} Investigation`);
+    setIncSeverity(sev);
+    setIncCategory(ls.source_summary || 'Log Set Investigation');
+    setIncDescription(
+      `Investigating complete Log Set ${ls.name || ls.id} (${ls.total_records || 0} log records, ${ls.threat_count ?? ls.suspicious_count ?? 0} threats).`
+    );
+  };
+
   const openCreateModal = async () => {
     setCreateOpen(true);
     setCreateError('');
-    setLoadingAlerts(true);
+    setLoadingLogSets(true);
     try {
-      const res = await fetchThreatDetectionResultsApi({
+      const res = await fetchLogSetsOverviewApi({
         limit: 50,
-        sort_by: 'score',
-        sort_dir: 'desc',
-        ...(activeLogSetId ? { log_set_id: activeLogSetId } : {}),
+        offset: 0,
       });
-      const items = res.results || [];
-      setEligibleAlerts(items);
+      const items = res.log_sets || [];
+      setEligibleLogSets(items);
       if (items.length > 0) {
-        const first = items[0];
-        setSelectedAlertId(first.id);
-        setIncTitle(first.activity || 'Security Incident Investigation');
-        setIncSeverity(first.severity || 'HIGH');
-        setIncCategory(first.activity || 'Authentication');
-        setIncDescription(
-          `Investigating ${first.activity || 'alert'} from ${first.source_ip || 'unknown source'}.`
-        );
+        const preferred =
+          (activeLogSetId && items.find((s) => s.id === activeLogSetId)) ||
+          items[0];
+        setSelectedLogSetId(preferred.id);
+        applyLogSetToForm(preferred);
       } else {
-        setSelectedAlertId('');
+        setSelectedLogSetId('');
       }
     } catch (err) {
       setCreateError(
         err?.response?.data?.detail ||
-          err?.response?.data?.message ||
-          err?.message ||
-          'Unable to load detected alerts for incident creation.'
+        err?.response?.data?.message ||
+        err?.message ||
+        'Unable to load Log Sets for incident creation.'
       );
     } finally {
-      setLoadingAlerts(false);
+      setLoadingLogSets(false);
     }
   };
 
-  const handleAlertSelection = (alertId) => {
-    setSelectedAlertId(alertId);
-    const found = eligibleAlerts.find((a) => a.id === alertId);
+  const handleLogSetSelection = (logSetId) => {
+    setSelectedLogSetId(logSetId);
+    const found = eligibleLogSets.find((s) => s.id === logSetId);
     if (found) {
-      setIncTitle(found.activity || 'Security Incident Investigation');
-      setIncSeverity(found.severity || 'HIGH');
-      setIncCategory(found.activity || 'Authentication');
-      setIncDescription(
-        `Investigating ${found.activity || 'alert'} from ${found.source_ip || 'unknown source'}.`
-      );
+      applyLogSetToForm(found);
     }
   };
 
   const handleCreateSubmit = async (e) => {
     e.preventDefault();
     if (creating) return;
-    if (!selectedAlertId) {
-      setCreateError('Please select a source alert.');
+    if (!selectedLogSetId) {
+      setCreateError('Please select a source Log Set.');
       return;
     }
     if (!incTitle.trim()) {
@@ -239,11 +244,11 @@ function IncidentManagementPage() {
     setCreateError('');
     try {
       await createIncidentApi({
-        source_alert_id: selectedAlertId,
+        log_set_id: selectedLogSetId,
         incident_title: incTitle.trim(),
         description: incDescription.trim(),
         severity: incSeverity,
-        category: incCategory.trim() || 'Security Alert',
+        category: incCategory.trim() || 'Log Set Investigation',
         assigned_to: assignToMe && user?.id ? user.id : null,
         investigation_notes: incNotes.trim(),
       });
@@ -253,8 +258,8 @@ function IncidentManagementPage() {
     } catch (err) {
       setCreateError(
         err?.response?.data?.detail ||
-          err?.message ||
-          'Unable to create incident.'
+        err?.message ||
+        'Unable to create incident.'
       );
     } finally {
       setCreating(false);
@@ -323,19 +328,6 @@ function IncidentManagementPage() {
         </div>
 
         <div className="d-flex align-items-center gap-2">
-          <button
-            type="button"
-            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1 rounded-3"
-            onClick={() => {
-              loadOverview();
-              loadIncidents();
-            }}
-            disabled={loadingOverview || loadingList}
-          >
-            <RefreshCw size={14} />
-            <span>Refresh</span>
-          </button>
-
           <button
             type="button"
             className="btn btn-sm btn-primary d-inline-flex align-items-center gap-2 rounded-3 cbl-log-upload-btn"
@@ -635,25 +627,25 @@ function IncidentManagementPage() {
               <div className="alert alert-danger py-2 small mb-3">{createError}</div>
             ) : null}
 
-            {loadingAlerts ? (
+            {loadingLogSets ? (
               <div className="cbl-dash-skeleton" style={{ height: '140px' }} />
-            ) : eligibleAlerts.length === 0 ? (
+            ) : eligibleLogSets.length === 0 ? (
               <div className="text-secondary small py-2">
-                No detected alerts available yet. Upload logs and run Threat Detection before creating an incident.
+                No analyzed Log Sets available yet. Upload logs in Log Analysis before creating an incident.
               </div>
             ) : (
               <form onSubmit={handleCreateSubmit}>
                 <div className="mb-3">
-                  <label className="form-label small fw-semibold">Source Alert</label>
+                  <label className="form-label small fw-semibold">Source Log Set</label>
                   <select
                     className="form-select form-select-sm"
-                    value={selectedAlertId}
-                    onChange={(e) => handleAlertSelection(e.target.value)}
+                    value={selectedLogSetId}
+                    onChange={(e) => handleLogSetSelection(e.target.value)}
                     required
                   >
-                    {eligibleAlerts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.detection_id} — {a.activity} ({a.severity})
+                    {eligibleLogSets.map((ls) => (
+                      <option key={ls.id} value={ls.id}>
+                        {ls.name}
                       </option>
                     ))}
                   </select>
@@ -726,7 +718,7 @@ function IncidentManagementPage() {
                     onChange={(e) => setAssignToMe(e.target.checked)}
                   />
                   <label htmlFor="inc-assign-me" className="form-check-label small">
-                    Assign this incident to me
+                    Assign
                   </label>
                 </div>
 

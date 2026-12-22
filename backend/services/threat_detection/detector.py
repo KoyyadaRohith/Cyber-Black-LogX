@@ -6,6 +6,7 @@ Keeps individual model scores and model disagreement explicit.
 """
 
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,12 @@ class ThreatDetectionEngine:
 
     def __init__(self, production_dir: Path | None = None, version: str = "1.0.0") -> None:
         if production_dir is None:
-            production_dir = Path(__file__).resolve().parents[3] / "ml" / "saved_models" / "production"
+            env_dir = os.getenv("ML_PRODUCTION_DIR", "").strip()
+            production_dir = (
+                Path(env_dir)
+                if env_dir
+                else Path(__file__).resolve().parents[3] / "ml" / "saved_models" / "production"
+            )
         self.production_dir = Path(production_dir)
         self.version = version
 
@@ -156,7 +162,7 @@ class ThreatDetectionEngine:
 
             disagreement = rf_tier != iso_tier
             has_invalid_score = "INVALID" in (rf_tier, iso_tier, freq_tier)
-            is_suspicious = (rf_tier in ("MEDIUM", "HIGH")) or (iso_tier in ("MEDIUM", "HIGH")) or len(patterns) > 0
+            is_suspicious = (rf_tier in ("MEDIUM", "HIGH")) or (iso_tier in ("MEDIUM", "HIGH"))
             if has_invalid_score and not is_suspicious:
                 detection_status = "INDETERMINATE"
             else:

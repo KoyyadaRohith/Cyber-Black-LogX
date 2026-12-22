@@ -56,6 +56,7 @@ def build_alert_records(
                 "all_detected_patterns": patterns,
                 "suspicion_score": risk["model_results"]["random_forest_suspicion_score"],
                 "anomaly_score": risk["model_results"]["isolation_forest_anomaly_score"],
+                "detection_status": risk.get("detection_status", det.get("detection_status", "BASELINE")),
                 "risk_level": risk["risk_level"],
                 "evidence_strength": risk["evidence_strength"],
                 "supporting_evidence": risk["evidence"],

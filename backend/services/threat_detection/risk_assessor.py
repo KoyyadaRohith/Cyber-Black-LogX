@@ -124,9 +124,17 @@ class RiskAssessmentEngine:
         )
         risk_level = self.map_score_to_level(composite_score)
 
+        raw_status = str(detection.get("detection_status") or "BASELINE").upper()
+        if raw_status == "INDETERMINATE" or "INVALID" in (rf_tier, iso_tier, freq_tier):
+            reconciled_status = "INDETERMINATE"
+        elif risk_level in ("MEDIUM", "HIGH", "CRITICAL"):
+            reconciled_status = "SUSPICIOUS"
+        else:
+            reconciled_status = "BASELINE"
+
         return {
             "record_id": detection["record_id"],
-            "detection_status": detection["detection_status"],
+            "detection_status": reconciled_status,
             "composite_risk_score": composite_score,
             "risk_methodology_version": self.METHODOLOGY_VERSION,
             "domain_applicability": domain_applicability,

@@ -61,19 +61,56 @@ USER_REGEX = re.compile(r"\b(?:for\s+(?:invalid\s+user\s+)?|user[=:\s]+)([A-Za-z
 PROTO_REGEX = re.compile(r"\b(TCP|UDP|ICMP|SSH|SSH2|HTTP|HTTPS|KERBEROS|NTLM|SMB|RDP|LDAP|DNS)\b", re.IGNORECASE)
 
 CSV_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
-    "timestamp": ("timestamp", "time", "event_time", "datetime", "date", "ts", "created_at"),
+    "timestamp": (
+        "timestamp",
+        "timestamp_utc",
+        "event_timestamp",
+        "time_utc",
+        "time",
+        "event_time",
+        "datetime",
+        "date",
+        "ts",
+        "created_at",
+    ),
     "source_ip": ("source_ip", "src_ip", "src", "client_ip", "ip"),
     "destination_ip": ("destination_ip", "dest_ip", "dst_ip", "dst", "target_ip"),
     "source_computer": ("source_computer", "src_host", "host", "computer", "src_computer"),
     "destination_computer": ("destination_computer", "dest_computer", "dst_host", "target_host"),
     "username": ("username", "user", "source_user_domain", "account", "actor", "user_name"),
-    "event_type": ("event_type", "event", "activity", "auth_type", "category", "event_name"),
+    "event_type": (
+        "event_type",
+        "event_category",
+        "event",
+        "activity",
+        "auth_type",
+        "category",
+        "event_name",
+        "simulated_attack_pattern",
+    ),
     "protocol": ("protocol", "proto"),
     "source_port": ("source_port", "src_port", "sport"),
     "destination_port": ("destination_port", "dest_port", "dst_port", "dport", "port"),
     "action": ("action", "auth_orientation", "logon_type", "method"),
-    "status": ("status", "success_or_failure", "result", "outcome"),
-    "message": ("message", "msg", "details", "description", "raw"),
+    "status": (
+        "status",
+        "event_outcome",
+        "auth_outcome",
+        "event_status",
+        "success_or_failure",
+        "result",
+        "outcome",
+    ),
+    "message": (
+        "message",
+        "detection_reason",
+        "failure_reason",
+        "threat_intel_note",
+        "msg",
+        "details",
+        "description",
+        "raw",
+    ),
 }
 
 
@@ -406,7 +443,11 @@ class LogAnalysisService:
             parsed_rows.append(
                 {
                     "row_number": idx,
-                    "record_id": self._unique_record_id(row.get("record_id"), idx, seen_record_ids),
+                    "record_id": self._unique_record_id(
+                        row.get("record_id") or row.get("event_id"),
+                        idx,
+                        seen_record_ids,
+                    ),
                     "event_timestamp": iso_ts,
                     "event_time_epoch": epoch_ts,
                     "source_ip": pick(row, "source_ip"),
@@ -963,31 +1004,45 @@ class LogAnalysisService:
                 "processing_stage": "Completed with warnings" if processing_warnings else "Completed",
                 "completed_at": completed_at,
             }
-            try:
-                updated_job = self.repo.update_for_user(
-                    "log_analysis_jobs",
-                    job["id"],
-                    user_id,
-                    update_payload,
-                ) or job
-            except Exception as exc:
-                err_str = str(exc)
-                if (
-                    "PGRST204" in err_str
-                    or "42703" in err_str
-                    or "processing_stage" in err_str
-                    or "processing_warnings" in err_str
-                ):
-                    update_payload.pop("processing_warnings", None)
-                    update_payload.pop("processing_stage", None)
+            updated_job = None
+            for _attempt in range(3):
+                try:
                     updated_job = self.repo.update_for_user(
                         "log_analysis_jobs",
                         job["id"],
                         user_id,
                         update_payload,
                     ) or job
-                else:
-                    raise
+                    break
+                except Exception as exc:
+                    err_str = str(exc)
+                    handled = False
+                    if (
+                        "PGRST204" in err_str
+                        or "42703" in err_str
+                        or "processing_stage" in err_str
+                        or "processing_warnings" in err_str
+                    ):
+                        update_payload.pop("processing_warnings", None)
+                        update_payload.pop("processing_stage", None)
+                        handled = True
+                    if (
+                        "23514" in err_str
+                        or "log_analysis_jobs_analysis_status_check" in err_str
+                        or "check constraint" in err_str.lower()
+                    ) and update_payload.get("analysis_status") in (
+                        "COMPLETED_WITH_WARNINGS",
+                        "PARTIALLY_FAILED",
+                    ):
+                        update_payload["analysis_status"] = "COMPLETED"
+                        handled = True
+                    if not handled:
+                        raise
+            if updated_job is None:
+                updated_job = job
+            if processing_warnings and "processing_warnings" not in updated_job:
+                updated_job = dict(updated_job)
+                updated_job["processing_warnings"] = processing_warnings
 
             log_set_obj = None
             if effective_log_set_id:

@@ -159,9 +159,20 @@ class RecommendationService:
         pending_sets = sum(
             1 for grp in by_log_set.values() if any(_is_pending(r) for r in grp)
         )
+
+        parsed_rows = fetch_all_user_rows(self.repo, "parsed_log_records", user_id, filters=flt)
+        unique_ips: set[str] = set()
+        for row in parsed_rows:
+            for field in ("source_ip", "destination_ip"):
+                val = str(row.get(field) or "").strip()
+                if val and val not in ("-", "—", "null", "None"):
+                    unique_ips.add(val)
+
         return {
             "total_recommendations": len(recs),
             "total_log_sets": len(by_log_set),
+            "total_logs": len(parsed_rows) if parsed_rows else len(recs),
+            "total_ips": len(unique_ips),
             "critical_count": critical,
             "high_count": high,
             "pending_actions": pending_rows,

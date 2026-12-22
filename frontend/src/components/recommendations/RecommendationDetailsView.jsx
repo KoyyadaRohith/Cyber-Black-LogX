@@ -2,15 +2,10 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
-  CheckCircle2,
-  ClipboardCheck,
   Lightbulb,
   ShieldAlert,
 } from 'lucide-react';
-import {
-  fetchRecommendationDetailsApi,
-  updateRecommendationStatusApi,
-} from '../../services/api';
+import { fetchRecommendationDetailsApi } from '../../services/api';
 
 function formatDateTime(iso) {
   if (!iso) return '—';
@@ -43,11 +38,8 @@ function getStatusBadgeClass(status) {
 
 function RecommendationDetailsView({ recommendationId, onBack }) {
   const [rec, setRec] = useState(null);
-  const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [saveMessage, setSaveMessage] = useState('');
 
   const loadDetails = useCallback(async () => {
     setLoading(true);
@@ -56,7 +48,6 @@ function RecommendationDetailsView({ recommendationId, onBack }) {
       const res = await fetchRecommendationDetailsApi(recommendationId);
       const item = res.recommendation || null;
       setRec(item);
-      setNotes(item?.analyst_notes || '');
     } catch (err) {
       setError(
         err?.response?.data?.detail ||
@@ -71,27 +62,6 @@ function RecommendationDetailsView({ recommendationId, onBack }) {
   useEffect(() => {
     loadDetails();
   }, [loadDetails]);
-
-  const handleStatusUpdate = async (newStatus) => {
-    if (!rec || saving) return;
-    setSaving(true);
-    setError('');
-    setSaveMessage('');
-    try {
-      const res = await updateRecommendationStatusApi(rec.id, newStatus, notes);
-      setRec(res.recommendation);
-      setNotes(res.recommendation?.analyst_notes || '');
-      setSaveMessage(`Status updated to ${res.recommendation?.status_label}.`);
-    } catch (err) {
-      setError(
-        err?.response?.data?.detail ||
-          err?.message ||
-          'Unable to update recommendation status.'
-      );
-    } finally {
-      setSaving(false);
-    }
-  };
 
   return (
     <div className="cbl-rec-details">
@@ -129,13 +99,6 @@ function RecommendationDetailsView({ recommendationId, onBack }) {
           >
             Retry
           </button>
-        </div>
-      ) : null}
-
-      {saveMessage ? (
-        <div className="alert alert-success d-flex align-items-center gap-2 rounded-4 mb-4 small">
-          <CheckCircle2 size={16} />
-          <span>{saveMessage}</span>
         </div>
       ) : null}
 
@@ -269,90 +232,6 @@ function RecommendationDetailsView({ recommendationId, onBack }) {
                       <div className="fw-medium text-break">{val}</div>
                     </div>
                   ))}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="row g-3 mb-4">
-            <div className="col-12 col-lg-6">
-              <div className="cbl-dash-card h-100">
-                <div className="d-flex align-items-center gap-2 mb-3">
-                  <ClipboardCheck size={18} className="text-primary" />
-                  <h2 className="cbl-dash-card-title">Recommended Actions</h2>
-                </div>
-                {Array.isArray(rec.recommended_actions) &&
-                rec.recommended_actions.length > 0 ? (
-                  <ol className="small ps-3 mb-3 d-flex flex-column gap-2">
-                    {rec.recommended_actions.map((act, i) => (
-                      <li key={i}>{act}</li>
-                    ))}
-                  </ol>
-                ) : (
-                  <p className="text-secondary small mb-3">No actions listed.</p>
-                )}
-
-                {Array.isArray(rec.investigation_steps) &&
-                rec.investigation_steps.length > 0 ? (
-                  <>
-                    <h3 className="small fw-bold text-secondary text-uppercase mb-2">
-                      Investigation Steps
-                    </h3>
-                    <ol className="small ps-3 mb-0 d-flex flex-column gap-1 text-secondary">
-                      {rec.investigation_steps.map((step, i) => (
-                        <li key={i}>{step}</li>
-                      ))}
-                    </ol>
-                  </>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="col-12 col-lg-6">
-              <div className="cbl-dash-card h-100">
-                <h2 className="cbl-dash-card-title mb-3">Analyst Actions</h2>
-                <div className="mb-3">
-                  <label
-                    htmlFor="rec-analyst-notes"
-                    className="form-label small fw-semibold text-secondary"
-                  >
-                    Analyst Notes
-                  </label>
-                  <textarea
-                    id="rec-analyst-notes"
-                    className="form-control form-control-sm"
-                    rows={3}
-                    placeholder="Record triage notes or mitigation outcome..."
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                  />
-                </div>
-
-                <div className="d-flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline-primary"
-                    disabled={saving}
-                    onClick={() => handleStatusUpdate('IN_PROGRESS')}
-                  >
-                    Mark as In Progress
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-success"
-                    disabled={saving}
-                    onClick={() => handleStatusUpdate('COMPLETED')}
-                  >
-                    Mark as Completed
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline-secondary"
-                    disabled={saving}
-                    onClick={() => handleStatusUpdate('DISMISSED')}
-                  >
-                    Dismiss
-                  </button>
                 </div>
               </div>
             </div>

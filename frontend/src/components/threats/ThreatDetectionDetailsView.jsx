@@ -237,7 +237,28 @@ function ThreatDetectionDetailsView({ detectionId, onBack }) {
                   External Threat Intelligence
                 </h2>
               </div>
-              <Link to="/threat-intelligence" className="btn btn-outline-primary btn-sm">
+              <Link
+                to={(() => {
+                  const params = new URLSearchParams();
+                  const lsId =
+                    detection.original_record?.log_set_id ||
+                    detection.threat_intelligence?.log_set_id ||
+                    '';
+                  const ipVal =
+                    detection.threat_intelligence?.ip_address ||
+                    (detection.source_ip && detection.source_ip !== '—'
+                      ? detection.source_ip
+                      : '');
+                  if (lsId) params.set('logSetId', lsId);
+                  if (detection.source_log_file) {
+                    params.set('logSetName', detection.source_log_file);
+                  }
+                  if (ipVal) params.set('ip', ipVal);
+                  const qs = params.toString();
+                  return qs ? `/threat-intelligence?${qs}` : '/threat-intelligence';
+                })()}
+                className="btn btn-outline-primary btn-sm"
+              >
                 Open Threat Intelligence
               </Link>
             </div>
@@ -274,7 +295,7 @@ function ThreatDetectionDetailsView({ detectionId, onBack }) {
             </div>
             {detection.original_record ? (
               <>
-                <div className="row g-3 small mb-3">
+                <div className="row g-3 small mb-0">
                   {[
                     ['Record ID', detection.original_record.record_id],
                     ['Row Number', detection.original_record.row_number],
@@ -295,9 +316,6 @@ function ThreatDetectionDetailsView({ detectionId, onBack }) {
                     </div>
                   ))}
                 </div>
-                <pre className="cbl-log-raw-box mb-0">
-                  {detection.original_record.raw_content || '—'}
-                </pre>
               </>
             ) : (
               <p className="text-secondary small mb-0">

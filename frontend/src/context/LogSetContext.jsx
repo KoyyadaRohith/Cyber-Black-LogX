@@ -37,7 +37,7 @@ export function LogSetProvider({ children }) {
     }
     setLoadingLogSets(true);
     try {
-      const res = await fetchLogSetsApi({ limit: 50 });
+      const res = await fetchLogSetsApi({ limit: 100 });
       const items = Array.isArray(res?.log_sets) ? res.log_sets : [];
       setLogSets(items);
       return items;

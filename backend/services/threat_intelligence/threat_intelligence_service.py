@@ -175,6 +175,10 @@ class ThreatIntelligenceService:
                 "classification": classification,
                 "indicator_scope": indicator_scope,
                 "indicator_type": indicator_type,
+                "ip_category": combined.get("ip_category"),
+                "category_label": combined.get("category_label"),
+                "external_reputation": combined.get("external_reputation"),
+                "confidence": combined.get("confidence"),
                 "evidence": combined.get("evidence") or [],
                 "limitations": combined.get("limitations") or [],
             },
@@ -303,24 +307,45 @@ class ThreatIntelligenceService:
                 if existing_rows:
                     return self._serialize_lookup(existing_rows[0], cached=True)
 
-            logger.info("ti_enrichment_skipped status=%s ip=%s", validation.status, norm_ip)
-            is_reserved = validation.status == "SKIPPED_RESERVED_IP"
+            logger.info("ti_enrichment_skipped status=%s category=%s ip=%s", validation.status, validation.ip_category, norm_ip)
+            is_private_cat = validation.ip_category == "PRIVATE_INTERNAL"
+            if is_private_cat:
+                disp_verdict = "INTERNAL NETWORK"
+                disp_status = "Internal Network"
+                classification = "INTERNAL_NETWORK_INDICATOR"
+                scope = "INTERNAL"
+            elif validation.ip_category in ("LOOPBACK", "LINK_LOCAL"):
+                disp_verdict = validation.category_label
+                disp_status = validation.category_label.title()
+                classification = validation.ip_category
+                scope = "INTERNAL"
+            else:
+                disp_verdict = validation.category_label
+                disp_status = validation.category_label.title()
+                classification = validation.ip_category
+                scope = "RESERVED"
+
             skipped_combined = {
                 "verdict": "INSUFFICIENT DATA",
-                "display_verdict": "Reserved/Test IP" if is_reserved else "Internal Network",
-                "display_status": "Reserved/Test IP" if is_reserved else "Internal Network",
-                "classification": "RESERVED_TEST_IP" if is_reserved else "INTERNAL_NETWORK_INDICATOR",
-                "indicator_scope": "RESERVED" if is_reserved else "INTERNAL",
+                "display_verdict": disp_verdict,
+                "display_status": disp_status,
+                "classification": classification,
+                "indicator_scope": scope,
+                "ip_category": validation.ip_category,
+                "category_label": validation.category_label,
+                "external_reputation": "NOT ASSESSED",
+                "confidence": "NOT ASSESSED",
                 "evidence": [
                     validation.reason,
                     (
-                        "Classified as a special-purpose reserved/documentation IP range; excluded from external Threat Intelligence queries."
-                        if is_reserved
-                        else "Classified as an internal/non-public network indicator for SOC investigation; not counted as clean or malicious."
+                        "Classified as an internal/private network indicator for SOC investigation; not counted as clean or malicious."
+                        if scope == "INTERNAL"
+                        else f"Classified as {validation.category_label}; excluded from external Threat Intelligence queries."
                     ),
                 ],
                 "limitations": [
-                    "Private, loopback, link-local, and reserved IP addresses are never sent to external Threat Intelligence APIs."
+                    "Private, loopback, link-local, documentation, multicast, unspecified, and reserved IP addresses are never sent to external Threat Intelligence APIs.",
+                    "N/A does not indicate zero risk. Evaluate internal activity evidence separately.",
                 ],
             }
             saved = self._persist_lookup(
@@ -926,7 +951,12 @@ class ThreatIntelligenceService:
         """Extract and deduplicate unique indicators locally without calling external providers."""
         candidates: dict[str, dict[str, Any]] = {}
 
-        def _register_ip(raw_val: str, event_ref: str | None = None) -> None:
+        def _register_ip(
+            raw_val: str,
+            event_ref: str | None = None,
+            event_timestamp: str | None = None,
+            event_type: str | None = None,
+        ) -> None:
             v_res = validate_public_ip(raw_val)
             if v_res.status == "INVALID_IP":
                 return
@@ -934,34 +964,61 @@ class ThreatIntelligenceService:
             entry = candidates.get(ip)
             if entry is None:
                 if v_res.status == "SKIPPED_PRIVATE_IP":
-                    scope, label = "INTERNAL", "Internal Network"
+                    scope = "INTERNAL"
+                    label = "INTERNAL NETWORK" if v_res.ip_category == "PRIVATE_INTERNAL" else v_res.category_label
                 elif v_res.status == "SKIPPED_RESERVED_IP":
-                    scope, label = "RESERVED", "Reserved/Test IP"
+                    scope = "RESERVED"
+                    label = v_res.category_label
                 else:
-                    scope, label = "PUBLIC", "Pending Investigation"
+                    scope = "PUBLIC"
+                    label = "Pending Investigation"
                 entry = {
                     "ip_address": ip,
                     "validation_status": v_res.status,
+                    "ip_category": v_res.ip_category,
+                    "category_label": v_res.category_label,
                     "indicator_scope": scope,
                     "classification_label": label,
+                    "overall_classification": label if not v_res.is_eligible else None,
+                    "external_reputation": "NOT ASSESSED" if not v_res.is_eligible else None,
+                    "confidence": "NOT ASSESSED" if not v_res.is_eligible else None,
+                    "country": None,
                     "is_public": v_res.is_eligible,
                     "occurrence_count": 0,
                     "event_refs": [],
+                    "latest_timestamp": None,
+                    "event_type": None,
+                    "internal_activity": None,
                 }
                 candidates[ip] = entry
             entry["occurrence_count"] += 1
             if event_ref and event_ref not in entry["event_refs"] and len(entry["event_refs"]) < 5:
                 entry["event_refs"].append(event_ref)
+            if event_timestamp:
+                ts_str = str(event_timestamp).strip()
+                if ts_str and (not entry["latest_timestamp"] or ts_str > entry["latest_timestamp"]):
+                    entry["latest_timestamp"] = ts_str
+            if event_type and not entry["event_type"]:
+                et_str = str(event_type).strip()
+                if et_str:
+                    entry["event_type"] = et_str
+
+        alerts: list[dict[str, Any]] = []
+        parsed: list[dict[str, Any]] = []
+        incidents: list[dict[str, Any]] = []
+        parsed_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
         if suspicious_rows is not None:
             for row in suspicious_rows:
                 ref = str(row.get("record_id") or "")
+                ts_val = row.get("event_timestamp")
+                et_val = row.get("event_type") or row.get("action")
                 for field in ("source_ip", "destination_ip", "source_computer", "destination_computer"):
                     val = row.get(field)
                     if val:
-                        _register_ip(str(val).strip(), ref)
+                        _register_ip(str(val).strip(), ref, ts_val, et_val)
                 for ext_ip in extract_unique_ips_from_text(row.get("message") or row.get("raw_content")):
-                    _register_ip(ext_ip, ref)
+                    _register_ip(ext_ip, ref, ts_val, et_val)
         elif log_set_id:
             alerts = fetch_all_user_rows(
                 self.repo,
@@ -975,6 +1032,15 @@ class ThreatIntelligenceService:
                 user_id,
                 filters={"log_set_id": log_set_id},
             )
+            try:
+                incidents = fetch_all_user_rows(
+                    self.repo,
+                    "incidents",
+                    user_id,
+                    filters={"log_set_id": log_set_id},
+                )
+            except Exception:
+                incidents = []
             parsed_by_key = {
                 (str(r.get("analysis_job_id") or ""), str(r.get("record_id") or "")): r
                 for r in parsed
@@ -983,6 +1049,8 @@ class ThreatIntelligenceService:
             for rec in parsed:
                 rid = str(rec.get("record_id") or "")
                 ref = rid or str(rec.get("id") or "")
+                ts_val = rec.get("event_timestamp")
+                et_val = rec.get("event_type") or rec.get("action")
                 for val in (
                     rec.get("source_ip"),
                     rec.get("destination_ip"),
@@ -990,14 +1058,16 @@ class ThreatIntelligenceService:
                     rec.get("destination_computer"),
                 ):
                     if val:
-                        _register_ip(str(val).strip(), ref)
+                        _register_ip(str(val).strip(), ref, ts_val, et_val)
                 for ext_ip in extract_unique_ips_from_text(rec.get("message") or rec.get("raw_content")):
-                    _register_ip(ext_ip, ref)
+                    _register_ip(ext_ip, ref, ts_val, et_val)
             for alert in alerts:
                 jid = str(alert.get("analysis_job_id") or "")
                 rid = str(alert.get("record_id") or "")
                 rec = parsed_by_key.get((jid, rid)) or {}
                 ref = str(alert.get("external_alert_id") or rid or alert.get("id") or "")
+                ts_val = rec.get("event_timestamp") or alert.get("event_timestamp")
+                et_val = rec.get("event_type") or rec.get("action")
                 for val in (
                     rec.get("source_ip"),
                     rec.get("destination_ip"),
@@ -1005,9 +1075,130 @@ class ThreatIntelligenceService:
                     rec.get("destination_computer") or alert.get("destination_computer"),
                 ):
                     if val:
-                        _register_ip(str(val).strip(), ref)
+                        _register_ip(str(val).strip(), ref, ts_val, et_val)
                 for ext_ip in extract_unique_ips_from_text(rec.get("message") or rec.get("raw_content")):
-                    _register_ip(ext_ip, ref)
+                    _register_ip(ext_ip, ref, ts_val, et_val)
+
+        # Build factual internal activity evidence strictly from actual persisted records (O(P + A))
+        if log_set_id and (parsed or alerts):
+            sev_rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+            parsed_by_ip: dict[str, list[dict[str, Any]]] = {}
+            for rec in parsed:
+                src = str(rec.get("source_ip") or rec.get("source_computer") or "").strip()
+                dst = str(rec.get("destination_ip") or rec.get("destination_computer") or "").strip()
+                if src in candidates:
+                    parsed_by_ip.setdefault(src, []).append(rec)
+                if dst and dst != src and dst in candidates:
+                    parsed_by_ip.setdefault(dst, []).append(rec)
+
+            alerts_by_ip: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+            for alert in alerts:
+                jid = str(alert.get("analysis_job_id") or "")
+                rid = str(alert.get("record_id") or "")
+                rec = parsed_by_key.get((jid, rid)) or {}
+                src = str(rec.get("source_ip") or rec.get("source_computer") or alert.get("source_computer") or "").strip()
+                dst = str(rec.get("destination_ip") or rec.get("destination_computer") or alert.get("destination_computer") or "").strip()
+                if src in candidates:
+                    alerts_by_ip.setdefault(src, []).append((alert, rec))
+                if dst and dst != src and dst in candidates:
+                    alerts_by_ip.setdefault(dst, []).append((alert, rec))
+
+            incident_count_by_alert: dict[str, int] = {}
+            for inc in incidents:
+                sa_id = str(inc.get("source_alert_id") or "")
+                if sa_id:
+                    incident_count_by_alert[sa_id] = incident_count_by_alert.get(sa_id, 0) + 1
+
+            for ip_k, item in candidates.items():
+                ip_events = parsed_by_ip.get(ip_k, [])
+                peers: set[str] = set()
+                users: set[str] = set()
+                failed_count = 0
+                susp_success_count = 0
+
+                for rec in ip_events:
+                    src = str(rec.get("source_ip") or rec.get("source_computer") or "").strip()
+                    dst = str(rec.get("destination_ip") or rec.get("destination_computer") or "").strip()
+                    other = dst if src == ip_k else src
+                    if other and other != ip_k:
+                        peers.add(other)
+                    u = str(rec.get("username") or "").strip()
+                    if u:
+                        users.add(u)
+                    st = str(rec.get("status") or "").strip().lower()
+                    if st in ("fail", "failed", "blocked", "denied", "rejected"):
+                        failed_count += 1
+                    elif st in ("success", "succeeded", "allowed") and str(rec.get("detection_status") or "").upper() == "SUSPICIOUS":
+                        susp_success_count += 1
+
+                related_alerts: list[dict[str, Any]] = []
+                related_incidents_count = 0
+                crit_n = high_n = med_n = susp_n = 0
+                max_sev = "NONE"
+                for alert, rec in alerts_by_ip.get(ip_k, []):
+                    aid = str(alert.get("id") or "")
+                    rid = str(alert.get("record_id") or "")
+                    if aid:
+                        related_incidents_count += incident_count_by_alert.get(aid, 0)
+                    rl = str(alert.get("risk_level") or "LOW").upper()
+                    ds = str(alert.get("detection_status") or "BASELINE").upper()
+                    if ds == "SUSPICIOUS":
+                        susp_n += 1
+                    if rl == "CRITICAL":
+                        crit_n += 1
+                    elif rl == "HIGH":
+                        high_n += 1
+                    elif rl == "MEDIUM":
+                        med_n += 1
+                    if sev_rank.get(rl, 0) > sev_rank.get(max_sev, 0):
+                        max_sev = rl
+                    if len(related_alerts) < 10:
+                        related_alerts.append(
+                            {
+                                "id": aid,
+                                "alert_id": alert.get("external_alert_id") or aid,
+                                "record_id": rid,
+                                "risk_level": rl,
+                                "detection_status": ds,
+                                "categories": alert.get("detection_categories") or [],
+                                "event_timestamp": rec.get("event_timestamp") or alert.get("event_timestamp"),
+                            }
+                        )
+
+                findings: list[str] = []
+                if failed_count > 0:
+                    findings.append(f"{failed_count} failed or blocked connection/authentication event(s) observed.")
+                if susp_success_count > 0:
+                    findings.append(f"{susp_success_count} suspicious successful authentication/connection event(s) observed.")
+                if crit_n + high_n > 0:
+                    findings.append(f"{crit_n + high_n} HIGH/CRITICAL detection alert(s) reference this IP.")
+                elif med_n > 0:
+                    findings.append(f"{med_n} MEDIUM detection alert(s) reference this IP.")
+                if len(peers) >= 2:
+                    findings.append(f"Communicated with {len(peers)} distinct peer IP/host(s) in this Log Set.")
+                if not findings and ip_events:
+                    findings.append(f"{len(ip_events)} log event(s) observed with no elevated internal alert severity.")
+
+                if max_sev == "NONE":
+                    internal_risk = "NO OBSERVED ACTIVITY"
+                else:
+                    internal_risk = max_sev
+
+                item["internal_activity"] = {
+                    "total_events": len(ip_events),
+                    "failed_logins": failed_count,
+                    "suspicious_successful_logins": susp_success_count,
+                    "suspicious_alerts_count": susp_n,
+                    "critical_alerts_count": crit_n,
+                    "high_alerts_count": high_n,
+                    "medium_alerts_count": med_n,
+                    "unique_peers": sorted(peers)[:10],
+                    "unique_users": sorted(users)[:10],
+                    "related_alerts": related_alerts,
+                    "related_incidents_count": related_incidents_count,
+                    "internal_risk_level": internal_risk,
+                    "findings": findings,
+                }
 
         # Attach any existing persisted lookups for this user/Log Set without triggering external calls
         existing_by_ip: dict[str, dict[str, Any]] = {}
@@ -1031,6 +1222,15 @@ class ThreatIntelligenceService:
             for ip_k, item in candidates.items():
                 lookup = existing_by_ip.get(ip_k) or cached_map.get(ip_k)
                 item["lookup"] = lookup
+                if item["is_public"] and lookup:
+                    vt_p = (lookup.get("providers") or {}).get("virustotal") or {}
+                    ab_p = (lookup.get("providers") or {}).get("abuseipdb") or {}
+                    country_val = ab_p.get("country_code") or vt_p.get("country") or None
+                    item["country"] = str(country_val).strip() if country_val else None
+                    item["external_reputation"] = lookup.get("overall_verdict") or "Unknown"
+                    ab_score = lookup.get("ab_confidence_score")
+                    item["confidence"] = f"{ab_score}%" if isinstance(ab_score, (int, float)) else "NOT ASSESSED"
+                    item["overall_classification"] = lookup.get("overall_verdict") or "Unknown"
 
         indicators = list(candidates.values())
         return {
@@ -1185,6 +1385,27 @@ class ThreatIntelligenceService:
             if str(alert.get("detection_status") or "").upper() == "SUSPICIOUS":
                 suspicious_by_set[sid] = suspicious_by_set.get(sid, 0) + 1
 
+        lookups = fetch_all_user_rows(
+            self.repo,
+            self.TABLE,
+            user_id,
+            order_by="queried_at",
+            desc=True,
+        )
+        latest_verdict_by_ip: dict[str, str] = {}
+        latest_verdict_by_set_ip: dict[tuple[str, str], str] = {}
+        for row in lookups:
+            ip_k = str(row.get("ip_address") or "").strip()
+            if not ip_k:
+                continue
+            serialized = self._serialize_lookup(row)
+            verdict_label = str(serialized.get("overall_verdict") or "Unknown")
+            sid_k = str(row.get("log_set_id") or "")
+            if sid_k and (sid_k, ip_k) not in latest_verdict_by_set_ip:
+                latest_verdict_by_set_ip[(sid_k, ip_k)] = verdict_label
+            if ip_k not in latest_verdict_by_ip:
+                latest_verdict_by_ip[ip_k] = verdict_label
+
         q = (search or "").strip().lower()
         st_norm = (status or "ALL").strip().upper()
         filtered: list[dict[str, Any]] = []
@@ -1206,7 +1427,16 @@ class ThreatIntelligenceService:
 
             total_logs = int(ls.get("total_records") or logs_by_set.get(sid, 0))
             suspicious_logs = suspicious_by_set.get(sid, 0)
-            unique_ip_count = len(ips_by_set.get(sid, set()))
+            ip_set = ips_by_set.get(sid, set())
+            unique_ip_count = len(ip_set)
+            malicious_ip_count = 0
+            suspicious_ip_count = 0
+            for ip_k in ip_set:
+                v = latest_verdict_by_set_ip.get((sid, ip_k)) or latest_verdict_by_ip.get(ip_k)
+                if v == "Malicious":
+                    malicious_ip_count += 1
+                elif v == "Suspicious":
+                    suspicious_ip_count += 1
             filtered.append(
                 {
                     "id": sid,
@@ -1215,6 +1445,8 @@ class ThreatIntelligenceService:
                     "total_logs": total_logs,
                     "suspicious_logs": suspicious_logs,
                     "unique_ip_count": unique_ip_count,
+                    "malicious_ip_count": malicious_ip_count,
+                    "suspicious_ip_count": suspicious_ip_count,
                     "analysis_date": ls.get("updated_at") or ls.get("created_at"),
                 }
             )

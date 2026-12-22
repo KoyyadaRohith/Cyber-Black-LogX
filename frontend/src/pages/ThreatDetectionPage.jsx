@@ -528,19 +528,6 @@ function ThreatDetectionPage() {
                 <option value="score:desc">Highest Score</option>
                 <option value="score:asc">Lowest Score</option>
               </select>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-                onClick={() => {
-                  loadSummary();
-                  loadResults();
-                }}
-                disabled={loadingResults}
-              >
-                <RefreshCw size={14} />
-                <span>Refresh</span>
-              </button>
             </div>
           </div>
 

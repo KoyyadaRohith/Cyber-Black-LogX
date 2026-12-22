@@ -10,11 +10,22 @@ from typing import Any
 import uuid
 from xml.sax.saxutils import escape as xml_escape
 
+from reportlab.graphics.charts.barcharts import VerticalBarChart
+from reportlab.graphics.shapes import Drawing, String
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter
+from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.lib.units import mm
+from reportlab.pdfgen import canvas as pdf_canvas
+from reportlab.platypus import (
+    HRFlowable,
+    KeepTogether,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from database.repositories.supabase_repository import SupabaseRepository
 from services.dashboard_service import DashboardService
@@ -202,6 +213,10 @@ class ReportService:
             all_recs = self.repo.list_for_user("security_recommendations", user_id, filters=flt, limit=1000, offset=0)
             all_incs = self.repo.list_for_user("incidents", user_id, filters=flt, limit=1000, offset=0)
             all_parsed = self.repo.list_for_user("parsed_log_records", user_id, filters=flt, limit=1000, offset=0)
+            try:
+                all_ti = self.repo.list_for_user("threat_intelligence_lookups", user_id, filters=flt, limit=500, offset=0)
+            except Exception:
+                all_ti = []
 
             jobs_by_id = {str(j["id"]): j for j in all_jobs if j.get("id")}
             alerts_by_id = {str(a["id"]): a for a in all_alerts if a.get("id")}
@@ -247,6 +262,51 @@ class ReportService:
                 if _match_incident(i)
             ]
 
+            # Deduplicate Threat Intelligence lookups by IP (latest record wins)
+            ti_by_ip: dict[str, dict[str, Any]] = {}
+            for row in all_ti:
+                ip_k = str(row.get("ip_address") or "").strip()
+                if not ip_k or ip_k in ti_by_ip:
+                    continue
+                vt_r = row.get("virustotal_result") or {}
+                ab_r = row.get("abuseipdb_result") or {}
+                comb = row.get("combined_assessment") or {}
+                status_u = str(row.get("lookup_status") or "").upper()
+                is_priv = status_u in ("SKIPPED_PRIVATE_IP", "SKIPPED_RESERVED_IP")
+                vt_text = (
+                    f"{vt_r.get('malicious', 0)} mal / {vt_r.get('suspicious', 0)} susp"
+                    if isinstance(vt_r, dict) and str(vt_r.get("status") or "").upper() == "COMPLETED"
+                    else "N/A"
+                )
+                ab_text = (
+                    f"{ab_r.get('abuse_confidence_score')}%"
+                    if isinstance(ab_r, dict)
+                    and str(ab_r.get("status") or "").upper() == "COMPLETED"
+                    and isinstance(ab_r.get("abuse_confidence_score"), (int, float))
+                    else "N/A"
+                )
+                raw_v = str(row.get("verdict") or "").upper()
+                if is_priv:
+                    verdict_label = str(comb.get("display_verdict") or "INTERNAL NETWORK")
+                elif raw_v == "HIGHLY SUSPICIOUS":
+                    verdict_label = "Malicious"
+                elif raw_v == "SUSPICIOUS":
+                    verdict_label = "Suspicious"
+                elif raw_v in ("LOW RISK INDICATORS", "NO KNOWN MALICIOUS INDICATORS"):
+                    verdict_label = "Low Risk"
+                else:
+                    verdict_label = "Unknown"
+                ti_by_ip[ip_k] = {
+                    "ip_address": ip_k,
+                    "ip_category": str(comb.get("category_label") or ("PRIVATE / INTERNAL" if is_priv else "PUBLIC")),
+                    "verdict": verdict_label,
+                    "virustotal": vt_text,
+                    "abuseipdb": ab_text,
+                    "lookup_status": status_u or "PENDING",
+                }
+            ti_summary = list(ti_by_ip.values())[:50]
+            malicious_ips = sum(1 for item in ti_summary if item["verdict"] == "Malicious")
+
             logs_processed = sum(int(j.get("records_processed") or 0) for j in jobs)
             suspicious = sum(1 for t in threats if t.get("detection_status") == "SUSPICIOUS")
             normal = sum(1 for t in threats if t.get("detection_status") == "BASELINE")
@@ -259,18 +319,40 @@ class ReportService:
                 sev = str(t.get("severity") or "LOW").upper()
                 sev_counts[sev] = sev_counts.get(sev, 0) + 1
 
+            highest_risk = (
+                "CRITICAL" if sev_counts["CRITICAL"] > 0
+                else "HIGH" if sev_counts["HIGH"] > 0
+                else "MEDIUM" if sev_counts["MEDIUM"] > 0
+                else "LOW"
+            )
+            risk_rate_pct = round((suspicious / len(threats)) * 100.0, 1) if threats else 0.0
+
+            conclusion_text = (
+                f"Based on the analysed telemetry, the overall highest observed risk level is {highest_risk}, "
+                f"with {suspicious} suspicious event(s) ({risk_rate_pct}% of {len(threats)} evaluated event(s)), "
+                f"{malicious_ips} malicious public IP indicator(s) identified via Threat Intelligence, "
+                f"{open_inc} active incident(s), and {pending_rec} pending recommendation(s). "
+                + (
+                    "Immediate SOC analyst triage is recommended for Critical/High findings and malicious external indicators."
+                    if (sev_counts["CRITICAL"] > 0 or sev_counts["HIGH"] > 0 or malicious_ips > 0)
+                    else "Continue routine security monitoring and retain baseline telemetry for ongoing auditing."
+                )
+            )
+
             return {
                 "executive_summary": (
                     f"During the selected reporting period, {logs_processed:,} log record(s) were processed across "
                     f"{len(jobs)} analysis job(s), yielding {len(threats)} evaluated event(s) "
-                    f"({suspicious} suspicious, {normal} baseline/normal), {open_inc} active incident(s), "
-                    f"and {pending_rec} pending recommendation(s)."
+                    f"({suspicious} suspicious, {normal} baseline/normal), {len(ti_summary)} unique IP indicator(s) "
+                    f"({malicious_ips} malicious), {open_inc} active incident(s), and {pending_rec} pending recommendation(s)."
                 ),
+                "conclusion": conclusion_text,
                 "key_metrics": [
                     {"label": "Logs Processed", "value": logs_processed},
                     {"label": "Detected Events", "value": len(threats)},
                     {"label": "Suspicious Events", "value": suspicious},
                     {"label": "Baseline / Normal", "value": normal},
+                    {"label": "Malicious IPs", "value": malicious_ips},
                     {"label": "Open / Active Incidents", "value": open_inc},
                     {"label": "Resolved / Closed Incidents", "value": res_inc},
                     {"label": "Pending Recommendations", "value": pending_rec},
@@ -281,6 +363,15 @@ class ReportService:
                         "data": [{"name": k.title(), "count": v} for k, v in sev_counts.items()],
                     }
                 ],
+                "risk_assessment_summary": {
+                    "highest_risk_level": highest_risk,
+                    "risk_rate_pct": risk_rate_pct,
+                    "critical_count": sev_counts["CRITICAL"],
+                    "high_count": sev_counts["HIGH"],
+                    "medium_count": sev_counts["MEDIUM"],
+                    "low_count": sev_counts["LOW"],
+                },
+                "threat_intelligence_summary": ti_summary,
                 "findings_columns": ["Timestamp", "Source IP", "Activity", "Severity", "Status", "Score"],
                 "findings_rows": [
                     [
@@ -303,7 +394,7 @@ class ReportService:
                         "status_label": t.get("status_label") or "",
                         "confidence_pct": t.get("confidence_pct", 0),
                     }
-                    for t in threats[:10]
+                    for t in threats[:50]
                 ],
                 "incidents_summary": [
                     {
@@ -314,7 +405,7 @@ class ReportService:
                         "assigned_analyst": i.get("assigned_analyst") or "Unassigned",
                         "created_at": i.get("created_at") or "",
                     }
-                    for i in incs[:10]
+                    for i in incs[:50]
                 ],
                 "recommendations_summary": [
                     {
@@ -324,7 +415,7 @@ class ReportService:
                         "category": r.get("category") or "",
                         "status_label": r.get("status_label") or r.get("status") or "",
                     }
-                    for r in recs[:10]
+                    for r in recs[:50]
                 ],
                 "limitations": [
                     "Model suspicion scores reflect PU-Bagging ranking confidence, not calibrated attack probabilities.",
@@ -775,185 +866,601 @@ class ReportService:
         rpt = details["report"]
         content = rpt["report_content"]
 
+        # Strict monochrome palette
+        c_black = colors.HexColor("#111111")
+        c_dark = colors.HexColor("#222222")
+        c_body = colors.HexColor("#444444")
+        c_muted = colors.HexColor("#777777")
+        c_border = colors.HexColor("#D9D9D9")
+        c_light = colors.HexColor("#E5E5E5")
+        c_subtle = colors.HexColor("#F5F5F5")
+        c_white = colors.HexColor("#FFFFFF")
+
+        page_w, page_h = A4
+        margin_x = 15 * mm
+        margin_top = 19 * mm
+        margin_bottom = 17 * mm
+        usable_w = page_w - 2 * margin_x  # 180 mm
+
+        report_id_str = str(rpt.get("external_report_id") or report_id)
+        report_type_label = str(rpt.get("report_type_label") or "Security Overview Report")
+        period_str = (
+            f"{str(rpt.get('reporting_period_start') or '')[:10]} to "
+            f"{str(rpt.get('reporting_period_end') or '')[:10]}"
+        )
+        gen_ts = f"{str(rpt.get('created_at') or '')[:19].replace('T', ' ')} UTC"
+        generated_by = str(rpt.get("generated_by") or "SOC Analyst")
+
+        class _NumberedCanvas(pdf_canvas.Canvas):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._saved_page_states: list[dict[str, Any]] = []
+
+            def showPage(self):
+                self._saved_page_states.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                total_pages = len(self._saved_page_states)
+                for state in self._saved_page_states:
+                    self.__dict__.update(state)
+                    self._draw_chrome(total_pages)
+                    super().showPage()
+                super().save()
+
+            def _draw_chrome(self, total_pages: int) -> None:
+                self.saveState()
+                # Header
+                self.setFont("Helvetica", 7.5)
+                self.setFillColor(c_muted)
+                self.drawString(margin_x, page_h - 11.5 * mm, "Cyber Black LogX  |  Security Assessment Report")
+                self.drawRightString(page_w - margin_x, page_h - 11.5 * mm, report_type_label)
+                self.setStrokeColor(c_border)
+                self.setLineWidth(0.5)
+                self.line(margin_x, page_h - 13.5 * mm, page_w - margin_x, page_h - 13.5 * mm)
+
+                # Footer
+                self.line(margin_x, 12.5 * mm, page_w - margin_x, 12.5 * mm)
+                self.setFont("Helvetica", 7.5)
+                self.setFillColor(c_muted)
+                self.drawString(margin_x, 8.5 * mm, "CONFIDENTIAL — Cyber Black LogX")
+                self.drawCentredString(page_w / 2.0, 8.5 * mm, f"Report ID: {report_id_str}")
+                self.drawRightString(page_w - margin_x, 8.5 * mm, f"Page {self._pageNumber} of {total_pages}")
+                self.restoreState()
+
         buf = io.BytesIO()
         doc = SimpleDocTemplate(
             buf,
-            pagesize=letter,
-            leftMargin=0.65 * inch,
-            rightMargin=0.65 * inch,
-            topMargin=0.75 * inch,
-            bottomMargin=0.7 * inch,
-            title=rpt["report_name"],
+            pagesize=A4,
+            leftMargin=margin_x,
+            rightMargin=margin_x,
+            topMargin=margin_top,
+            bottomMargin=margin_bottom,
+            title=str(rpt.get("report_name") or "Security Assessment Report"),
+            author="Cyber Black LogX",
         )
+
         styles = getSampleStyleSheet()
+        kicker_style = ParagraphStyle(
+            "CBLKicker",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=8.5,
+            leading=11,
+            textColor=c_muted,
+            spaceAfter=3,
+        )
         title_style = ParagraphStyle(
             "CBLTitle",
             parent=styles["Heading1"],
-            fontSize=18,
-            textColor=colors.HexColor("#11152E"),
-            spaceAfter=6,
+            fontName="Helvetica-Bold",
+            fontSize=22,
+            leading=26,
+            textColor=c_black,
+            spaceAfter=4,
         )
-        heading_style = ParagraphStyle(
-            "CBLHeading",
+        section_style = ParagraphStyle(
+            "CBLSection",
             parent=styles["Heading2"],
-            fontSize=12,
-            textColor=colors.HexColor("#4B2ED5"),
+            fontName="Helvetica-Bold",
+            fontSize=13,
+            leading=16,
+            textColor=c_black,
             spaceBefore=12,
-            spaceAfter=6,
+            spaceAfter=4,
+            keepWithNext=True,
+        )
+        sub_style = ParagraphStyle(
+            "CBLSub",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=9.5,
+            leading=12,
+            textColor=c_dark,
+            spaceBefore=6,
+            spaceAfter=3,
+            keepWithNext=True,
         )
         body_style = ParagraphStyle(
             "CBLBody",
             parent=styles["Normal"],
-            fontSize=9.5,
+            fontName="Helvetica",
+            fontSize=9,
             leading=13,
-            textColor=colors.HexColor("#262947"),
+            textColor=c_body,
+        )
+        small_muted_style = ParagraphStyle(
+            "CBLSmallMuted",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=8,
+            leading=10.5,
+            textColor=c_muted,
+        )
+        th_style = ParagraphStyle(
+            "CBLTH",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=8,
+            leading=10,
+            textColor=c_black,
         )
         cell_style = ParagraphStyle(
             "CBLCell",
             parent=styles["Normal"],
-            fontSize=8,
+            fontName="Helvetica",
+            fontSize=7.8,
             leading=10,
-            textColor=colors.HexColor("#1F223D"),
+            textColor=c_dark,
+        )
+        cell_right_style = ParagraphStyle(
+            "CBLCellRight",
+            parent=cell_style,
+            alignment=2,
+        )
+        kpi_label_style = ParagraphStyle(
+            "CBLKPILabel",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=7.2,
+            leading=9.5,
+            textColor=c_muted,
+        )
+        kpi_val_style = ParagraphStyle(
+            "CBLKPIVal",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=17,
+            leading=20,
+            textColor=c_black,
+        )
+        sev_badge_dark = ParagraphStyle(
+            "CBLSevDark",
+            parent=cell_style,
+            fontName="Helvetica-Bold",
+            fontSize=7.2,
+            textColor=c_white,
+            alignment=1,
+        )
+        sev_badge_light = ParagraphStyle(
+            "CBLSevLight",
+            parent=cell_style,
+            fontName="Helvetica-Bold",
+            fontSize=7.2,
+            textColor=c_black,
+            alignment=1,
         )
 
-        story = [
-            Paragraph("Cyber Black LogX — Security Operations Report", heading_style),
-            Paragraph(xml_escape(str(rpt["report_name"] or "")), title_style),
-            Paragraph(
-                f"<b>Report ID:</b> {xml_escape(str(rpt['external_report_id']))} &nbsp;|&nbsp; "
-                f"<b>Type:</b> {xml_escape(str(rpt['report_type_label']))} &nbsp;|&nbsp; "
-                f"<b>Generated By:</b> {xml_escape(str(rpt['generated_by']))}",
-                body_style,
-            ),
-            Paragraph(
-                f"<b>Reporting Period:</b> {xml_escape(str(rpt['reporting_period_start'])[:10])} to "
-                f"{xml_escape(str(rpt['reporting_period_end'])[:10])} &nbsp;|&nbsp; "
-                f"<b>Generated At:</b> {xml_escape(str(rpt['created_at'] or '')[:19])} UTC",
-                body_style,
-            ),
-            Spacer(1, 10),
-            Paragraph("Executive Summary", heading_style),
-            Paragraph(xml_escape(str(content.get("executive_summary") or "No summary available.")), body_style),
-            Spacer(1, 8),
-            Paragraph("Security Statistics", heading_style),
-        ]
+        def _base_table_style() -> list[tuple]:
+            return [
+                ("BACKGROUND", (0, 0), (-1, 0), c_light),
+                ("TEXTCOLOR", (0, 0), (-1, 0), c_black),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [c_white, c_subtle]),
+                ("LINEABOVE", (0, 0), (-1, 0), 0.9, c_black),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.7, c_dark),
+                ("LINEBELOW", (0, -1), (-1, -1), 0.7, c_black),
+                ("INNERGRID", (0, 0), (-1, -1), 0.35, c_border),
+                ("BOX", (0, 0), (-1, -1), 0.45, c_border),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
+            ]
 
+        def _section_header(num: str, title: str) -> list[Any]:
+            return [
+                Paragraph(f"{num}  {xml_escape(title.upper())}", section_style),
+                HRFlowable(width="100%", thickness=0.9, color=c_black, spaceAfter=6),
+            ]
+
+        def _sev_cell(sev_val: Any) -> tuple[Paragraph, colors.Color | None]:
+            s = str(sev_val or "LOW").strip().upper()
+            if s in ("CRITICAL", "HIGH"):
+                return Paragraph(xml_escape(s), sev_badge_dark), c_black if s == "CRITICAL" else colors.HexColor("#333333")
+            return Paragraph(xml_escape(s), sev_badge_light), c_light if s == "MEDIUM" else c_subtle
+
+        story: list[Any] = []
+
+        # ── Cover / Title Block ───────────────────────────────────────────────
+        story.append(Paragraph("CYBER BLACK LOGX  •  SECURITY OPERATIONS REPORT", kicker_style))
+        story.append(Paragraph("Security Assessment Report", title_style))
+        story.append(
+            Paragraph(
+                xml_escape(str(rpt.get("report_name") or report_type_label)),
+                ParagraphStyle("CBLSubtitle", parent=body_style, fontSize=11, textColor=c_body, spaceAfter=8),
+            )
+        )
+        story.append(HRFlowable(width="100%", thickness=1.5, color=c_black, spaceAfter=8))
+
+        meta_rows = [
+            [
+                Paragraph("<b>Report ID</b>", th_style),
+                Paragraph(xml_escape(report_id_str), cell_style),
+                Paragraph("<b>Report Type</b>", th_style),
+                Paragraph(xml_escape(report_type_label), cell_style),
+            ],
+            [
+                Paragraph("<b>Reporting Period</b>", th_style),
+                Paragraph(xml_escape(period_str), cell_style),
+                Paragraph("<b>Generated Timestamp</b>", th_style),
+                Paragraph(xml_escape(gen_ts), cell_style),
+            ],
+            [
+                Paragraph("<b>Generated By</b>", th_style),
+                Paragraph(xml_escape(generated_by), cell_style),
+                Paragraph("<b>Classification</b>", th_style),
+                Paragraph("CONFIDENTIAL — Internal SOC Use", cell_style),
+            ],
+        ]
+        meta_table = Table(
+            meta_rows,
+            colWidths=[34 * mm, 56 * mm, 36 * mm, 54 * mm],
+        )
+        meta_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (0, -1), c_subtle),
+                    ("BACKGROUND", (2, 0), (2, -1), c_subtle),
+                    ("BOX", (0, 0), (-1, -1), 0.6, c_dark),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.35, c_border),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4.5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
+                ]
+            )
+        )
+        story.append(meta_table)
+        story.append(Spacer(1, 10))
+
+        # ── 1. Executive Summary & KPI Cards ──────────────────────────────────
+        story.extend(_section_header("01", "Executive Summary"))
         metrics = content.get("key_metrics") or []
         if metrics:
-            m_data = [["Metric", "Value"]] + [[str(m["label"]), str(m["value"])] for m in metrics]
-            m_table = Table(m_data, colWidths=[3.8 * inch, 2.8 * inch])
-            m_table.setStyle(
-                TableStyle(
+            kpi_cells: list[list[Any]] = []
+            row_buf: list[Any] = []
+            for m in metrics:
+                val_str = f"{m['value']:,}" if isinstance(m.get("value"), (int, float)) else str(m.get("value") if m.get("value") is not None else "—")
+                cell_tbl = Table(
                     [
-                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#623BFF")),
-                        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                        ("FONTSIZE", (0, 0), (-1, -1), 9),
-                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCD9F5")),
-                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F7F6FF")]),
-                        ("PADDING", (0, 0), (-1, -1), 6),
-                    ]
+                        [Paragraph(xml_escape(str(m.get("label") or "").upper()), kpi_label_style)],
+                        [Paragraph(xml_escape(val_str), kpi_val_style)],
+                    ],
+                    colWidths=[42 * mm],
+                    rowHeights=[22, 25],
                 )
-            )
-            story.append(m_table)
-
-        for chart in content.get("charts") or []:
-            chart_rows = chart.get("data") or []
-            if chart_rows:
-                story.append(Spacer(1, 10))
-                story.append(Paragraph(xml_escape(str(chart.get("title") or "Distribution")), heading_style))
-                c_data = [["Category", "Count"]] + [
-                    [str(item.get("name") or ""), str(item.get("count", 0))] for item in chart_rows
-                ]
-                c_table = Table(c_data, colWidths=[3.8 * inch, 2.8 * inch])
-                c_table.setStyle(
+                cell_tbl.setStyle(
                     TableStyle(
                         [
-                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EAE7FF")),
-                            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                            ("FONTSIZE", (0, 0), (-1, -1), 9),
-                            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DCD9F5")),
-                            ("PADDING", (0, 0), (-1, -1), 5),
+                            ("BACKGROUND", (0, 0), (-1, -1), c_subtle),
+                            ("LINEABOVE", (0, 0), (-1, 0), 2.0, c_black),
+                            ("BOX", (0, 0), (-1, -1), 0.45, c_border),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                            ("TOPPADDING", (0, 0), (-1, 0), 5),
+                            ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
+                            ("TOPPADDING", (0, 1), (-1, 1), 1),
+                            ("BOTTOMPADDING", (0, 1), (-1, 1), 6),
                         ]
                     )
                 )
-                story.append(c_table)
+                row_buf.append(cell_tbl)
+                if len(row_buf) == 4:
+                    kpi_cells.append(row_buf)
+                    row_buf = []
+            if row_buf:
+                while len(row_buf) < 4:
+                    row_buf.append("")
+                kpi_cells.append(row_buf)
 
-        incidents_summary = content.get("incidents_summary") or []
-        if incidents_summary:
-            story.append(Spacer(1, 10))
-            story.append(Paragraph("Incident Information", heading_style))
-            inc_data = [[Paragraph(f"<b>{h}</b>", cell_style) for h in ("Incident ID", "Title", "Severity", "Status", "Assigned")]]
-            for inc in incidents_summary:
-                inc_data.append([
-                    Paragraph(xml_escape(str(inc.get("incident_code") or "—")), cell_style),
-                    Paragraph(xml_escape(str(inc.get("title") or "—")), cell_style),
-                    Paragraph(xml_escape(str(inc.get("severity") or "—")), cell_style),
-                    Paragraph(xml_escape(str(inc.get("status_label") or "—")), cell_style),
-                    Paragraph(xml_escape(str(inc.get("assigned_analyst") or "Unassigned")), cell_style),
-                ])
-            inc_table = Table(inc_data, colWidths=[1.2 * inch, 2.5 * inch, 1.0 * inch, 1.1 * inch, 1.4 * inch], repeatRows=1)
-            inc_table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EAE7FF")), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DCD9F5")), ("PADDING", (0, 0), (-1, -1), 4)]))
-            story.append(inc_table)
-
-        recs_summary = content.get("recommendations_summary") or []
-        if recs_summary:
-            story.append(Spacer(1, 10))
-            story.append(Paragraph("Recommendations", heading_style))
-            rec_data = [[Paragraph(f"<b>{h}</b>", cell_style) for h in ("ID", "Title", "Priority", "Category", "Status")]]
-            for rec in recs_summary:
-                rec_data.append([
-                    Paragraph(xml_escape(str(rec.get("recommendation_id") or "—")), cell_style),
-                    Paragraph(xml_escape(str(rec.get("title") or "—")), cell_style),
-                    Paragraph(xml_escape(str(rec.get("priority") or "—")), cell_style),
-                    Paragraph(xml_escape(str(rec.get("category") or "—")), cell_style),
-                    Paragraph(xml_escape(str(rec.get("status_label") or "—")), cell_style),
-                ])
-            rec_table = Table(rec_data, colWidths=[1.1 * inch, 2.5 * inch, 0.9 * inch, 1.6 * inch, 1.1 * inch], repeatRows=1)
-            rec_table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EAE7FF")), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DCD9F5")), ("PADDING", (0, 0), (-1, -1), 4)]))
-            story.append(rec_table)
-
-        cols = content.get("findings_columns") or []
-        rows = content.get("findings_rows") or []
-        story.append(Spacer(1, 10))
-        story.append(Paragraph("Detailed Findings", heading_style))
-        if cols and rows:
-            col_count = len(cols)
-            usable_width = 7.2 * inch
-            col_w = usable_width / max(1, col_count)
-            table_data = [[Paragraph(f"<b>{xml_escape(str(c))}</b>", cell_style) for c in cols]]
-            for r in rows[:100]:
-                table_data.append([Paragraph(xml_escape(str(val if val is not None else "—")), cell_style) for val in r])
-            f_table = Table(table_data, colWidths=[col_w] * col_count, repeatRows=1)
-            f_table.setStyle(
+            kpi_grid = Table(kpi_cells, colWidths=[45 * mm] * 4)
+            kpi_grid.setStyle(
                 TableStyle(
                     [
-                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EAE7FF")),
-                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DCD9F5")),
                         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("PADDING", (0, 0), (-1, -1), 4),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                        ("TOPPADDING", (0, 0), (-1, -1), 2),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                     ]
                 )
             )
-            story.append(f_table)
+            story.append(kpi_grid)
+            story.append(Spacer(1, 6))
+
+        exec_text = str(content.get("executive_summary") or "No executive summary available.")
+        story.append(Paragraph(xml_escape(exec_text), body_style))
+
+        # ── 2. Security Overview & Monochrome Chart ───────────────────────────
+        charts = content.get("charts") or []
+        if charts:
+            story.extend(_section_header("02", "Security Overview"))
+            for chart in charts:
+                chart_rows = chart.get("data") or []
+                if not chart_rows:
+                    continue
+                cats = [str(item.get("name") or "") for item in chart_rows]
+                vals = [int(item.get("count") or 0) for item in chart_rows]
+                max_val = max(vals) if vals and max(vals) > 0 else 4
+
+                drawing = Drawing(usable_w, 132)
+                drawing.add(
+                    String(
+                        0,
+                        118,
+                        str(chart.get("title") or "Severity Distribution"),
+                        fontName="Helvetica-Bold",
+                        fontSize=9.5,
+                        fillColor=c_black,
+                    )
+                )
+                bc = VerticalBarChart()
+                bc.x = 28
+                bc.y = 20
+                bc.height = 88
+                bc.width = usable_w - 40
+                bc.data = [vals]
+                bc.categoryAxis.categoryNames = cats
+                bc.categoryAxis.labels.fontName = "Helvetica"
+                bc.categoryAxis.labels.fontSize = 8
+                bc.categoryAxis.labels.fillColor = c_dark
+                bc.categoryAxis.strokeColor = c_dark
+                bc.valueAxis.valueMin = 0
+                bc.valueAxis.valueMax = max_val + max(1, int(round(max_val * 0.25)))
+                bc.valueAxis.labels.fontName = "Helvetica"
+                bc.valueAxis.labels.fontSize = 7.5
+                bc.valueAxis.labels.fillColor = c_muted
+                bc.valueAxis.strokeColor = c_border
+                bc.valueAxis.gridStrokeColor = c_light
+                bc.valueAxis.visibleGrid = True
+                bc.valueAxis.forceZero = True
+                bc.barWidth = 22
+                bc.barLabelFormat = "%d"
+                bc.barLabels.nudge = 5
+                bc.barLabels.fontName = "Helvetica-Bold"
+                bc.barLabels.fontSize = 7.5
+                bc.barLabels.fillColor = c_black
+                bar_shades = [
+                    colors.HexColor("#111111"),
+                    colors.HexColor("#444444"),
+                    colors.HexColor("#777777"),
+                    colors.HexColor("#B5B5B5"),
+                ]
+                for idx in range(len(vals)):
+                    bc.bars[(0, idx)].fillColor = bar_shades[idx % len(bar_shades)]
+                    bc.bars[(0, idx)].strokeColor = c_black
+                    bc.bars[(0, idx)].strokeWidth = 0.4
+                drawing.add(bc)
+                story.append(KeepTogether([drawing]))
+                story.append(Spacer(1, 4))
+
+        # ── 3. Threat Detection Findings ──────────────────────────────────────
+        detected_threats = content.get("detected_threats_summary") or []
+        story.extend(_section_header("03", "Threat Detection Findings"))
+        if detected_threats:
+            td_headers = ["Detection ID", "Source IP", "Activity", "Severity", "Status", "Score"]
+            td_data: list[list[Any]] = [[Paragraph(h, th_style) for h in td_headers]]
+            td_style_cmds = _base_table_style()
+            for r_idx, t in enumerate(detected_threats, start=1):
+                sev_para, sev_bg = _sev_cell(t.get("severity"))
+                td_data.append(
+                    [
+                        Paragraph(xml_escape(str(t.get("detection_id") or "—")), cell_style),
+                        Paragraph(xml_escape(str(t.get("source_ip") or "—")), cell_style),
+                        Paragraph(xml_escape(str(t.get("activity") or "—")), cell_style),
+                        sev_para,
+                        Paragraph(xml_escape(str(t.get("status_label") or "—")), cell_style),
+                        Paragraph(xml_escape(f"{t.get('confidence_pct', 0)}%"), cell_right_style),
+                    ]
+                )
+                if sev_bg is not None:
+                    td_style_cmds.append(("BACKGROUND", (3, r_idx), (3, r_idx), sev_bg))
+                td_style_cmds.append(("VALIGN", (3, r_idx), (3, r_idx), "MIDDLE"))
+            td_table = Table(
+                td_data,
+                colWidths=[31 * mm, 27 * mm, 66 * mm, 20 * mm, 20 * mm, 16 * mm],
+                repeatRows=1,
+            )
+            td_table.setStyle(TableStyle(td_style_cmds))
+            story.append(td_table)
         else:
-            story.append(Paragraph("No detailed records found in the selected reporting period.", body_style))
+            story.append(Paragraph("No threat detection findings were recorded during the selected reporting period.", body_style))
+
+        # ── 4. Threat Intelligence ────────────────────────────────────────────
+        ti_summary = content.get("threat_intelligence_summary") or []
+        story.extend(_section_header("04", "Threat Intelligence"))
+        if ti_summary:
+            ti_headers = ["IP Address", "IP Category", "VirusTotal", "AbuseIPDB", "Verdict", "Lookup Status"]
+            ti_data: list[list[Any]] = [[Paragraph(h, th_style) for h in ti_headers]]
+            for ti in ti_summary:
+                ti_data.append(
+                    [
+                        Paragraph(xml_escape(str(ti.get("ip_address") or "—")), cell_style),
+                        Paragraph(xml_escape(str(ti.get("ip_category") or "PUBLIC")), cell_style),
+                        Paragraph(xml_escape(str(ti.get("virustotal") or "N/A")), cell_style),
+                        Paragraph(xml_escape(str(ti.get("abuseipdb") or "N/A")), cell_style),
+                        Paragraph(xml_escape(str(ti.get("verdict") or "NOT ASSESSED")), cell_style),
+                        Paragraph(xml_escape(str(ti.get("lookup_status") or "PENDING")), cell_style),
+                    ]
+                )
+            ti_table = Table(
+                ti_data,
+                colWidths=[31 * mm, 33 * mm, 28 * mm, 22 * mm, 32 * mm, 34 * mm],
+                repeatRows=1,
+            )
+            ti_table.setStyle(TableStyle(_base_table_style()))
+            story.append(ti_table)
+            story.append(Spacer(1, 3))
+            story.append(
+                Paragraph(
+                    "Note: Private, loopback, link-local, documentation, multicast, unspecified, and reserved IP addresses "
+                    "are never sent to external providers (VirusTotal / AbuseIPDB show N/A; external reputation is NOT ASSESSED). "
+                    "Missing or skipped provider data does not indicate zero risk.",
+                    small_muted_style,
+                )
+            )
+        else:
+            story.append(Paragraph("No Threat Intelligence lookups were recorded during the selected reporting period.", body_style))
+
+        # ── 5. Risk Assessment ────────────────────────────────────────────────
+        risk_summary = content.get("risk_assessment_summary") or {}
+        story.extend(_section_header("05", "Risk Assessment"))
+        if risk_summary:
+            ra_data = [
+                [Paragraph(h, th_style) for h in ("Highest Risk Level", "Suspicious Rate", "Critical", "High", "Medium", "Low")],
+                [
+                    Paragraph(f"<b>{xml_escape(str(risk_summary.get('highest_risk_level') or 'LOW'))}</b>", cell_style),
+                    Paragraph(xml_escape(f"{risk_summary.get('risk_rate_pct', 0)}%"), cell_right_style),
+                    Paragraph(xml_escape(str(risk_summary.get("critical_count", 0))), cell_right_style),
+                    Paragraph(xml_escape(str(risk_summary.get("high_count", 0))), cell_right_style),
+                    Paragraph(xml_escape(str(risk_summary.get("medium_count", 0))), cell_right_style),
+                    Paragraph(xml_escape(str(risk_summary.get("low_count", 0))), cell_right_style),
+                ],
+            ]
+            ra_table = Table(ra_data, colWidths=[40 * mm, 32 * mm, 27 * mm, 27 * mm, 27 * mm, 27 * mm])
+            ra_table.setStyle(TableStyle(_base_table_style()))
+            story.append(ra_table)
+            story.append(Spacer(1, 3))
+            story.append(
+                Paragraph(
+                    "Risk tiers are derived using the existing Cyber Black LogX RiskAssessmentEngine composite methodology. "
+                    "PU-Bagging suspicion scores are ranking confidence signals, not calibrated attack probabilities.",
+                    small_muted_style,
+                )
+            )
+        else:
+            story.append(Paragraph("No composite risk assessment summary is available for this report type.", body_style))
+
+        # ── 6. Incident Management ────────────────────────────────────────────
+        incidents_summary = content.get("incidents_summary") or []
+        story.extend(_section_header("06", "Incident Management"))
+        if incidents_summary:
+            inc_headers = ["Incident ID", "Title", "Severity", "Status", "Assigned", "Created"]
+            inc_data: list[list[Any]] = [[Paragraph(h, th_style) for h in inc_headers]]
+            inc_cmds = _base_table_style()
+            for r_idx, inc in enumerate(incidents_summary, start=1):
+                sev_para, sev_bg = _sev_cell(inc.get("severity"))
+                inc_data.append(
+                    [
+                        Paragraph(xml_escape(str(inc.get("incident_code") or "—")), cell_style),
+                        Paragraph(xml_escape(str(inc.get("title") or "—")), cell_style),
+                        sev_para,
+                        Paragraph(xml_escape(str(inc.get("status_label") or "—")), cell_style),
+                        Paragraph(xml_escape(str(inc.get("assigned_analyst") or "Unassigned")), cell_style),
+                        Paragraph(xml_escape(str(inc.get("created_at") or "")[:10] or "—"), cell_style),
+                    ]
+                )
+                if sev_bg is not None:
+                    inc_cmds.append(("BACKGROUND", (2, r_idx), (2, r_idx), sev_bg))
+                inc_cmds.append(("VALIGN", (2, r_idx), (2, r_idx), "MIDDLE"))
+            inc_table = Table(
+                inc_data,
+                colWidths=[24 * mm, 58 * mm, 20 * mm, 24 * mm, 32 * mm, 22 * mm],
+                repeatRows=1,
+            )
+            inc_table.setStyle(TableStyle(inc_cmds))
+            story.append(inc_table)
+        else:
+            story.append(Paragraph("No incidents were recorded during the selected reporting period.", body_style))
+
+        # ── 7. Recommendations (Ordered by Priority) ──────────────────────────
+        recs_summary = content.get("recommendations_summary") or []
+        prio_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+        sorted_recs = sorted(
+            recs_summary,
+            key=lambda x: prio_order.get(str(x.get("priority") or "LOW").upper(), 4),
+        )
+        story.extend(_section_header("07", "Recommendations"))
+        if sorted_recs:
+            rec_headers = ["Rec ID", "Recommendation Title", "Priority", "Category", "Status"]
+            rec_data: list[list[Any]] = [[Paragraph(h, th_style) for h in rec_headers]]
+            rec_cmds = _base_table_style()
+            for r_idx, rec in enumerate(sorted_recs, start=1):
+                p_para, p_bg = _sev_cell(rec.get("priority"))
+                rec_data.append(
+                    [
+                        Paragraph(xml_escape(str(rec.get("recommendation_id") or "—")), cell_style),
+                        Paragraph(xml_escape(str(rec.get("title") or "—")), cell_style),
+                        p_para,
+                        Paragraph(xml_escape(str(rec.get("category") or "—")), cell_style),
+                        Paragraph(xml_escape(str(rec.get("status_label") or "—")), cell_style),
+                    ]
+                )
+                if p_bg is not None:
+                    rec_cmds.append(("BACKGROUND", (2, r_idx), (2, r_idx), p_bg))
+                rec_cmds.append(("VALIGN", (2, r_idx), (2, r_idx), "MIDDLE"))
+            rec_table = Table(
+                rec_data,
+                colWidths=[30 * mm, 64 * mm, 20 * mm, 42 * mm, 24 * mm],
+                repeatRows=1,
+            )
+            rec_table.setStyle(TableStyle(rec_cmds))
+            story.append(rec_table)
+        else:
+            story.append(Paragraph("No security recommendations were generated during the selected reporting period.", body_style))
+
+        # ── 8. Detailed Technical Evidence ────────────────────────────────────
+        cols = content.get("findings_columns") or []
+        rows = content.get("findings_rows") or []
+        story.extend(_section_header("08", "Detailed Technical Evidence"))
+        if cols and rows:
+            col_count = len(cols)
+            if col_count == 6:
+                col_widths = [30 * mm, 25 * mm, 68 * mm, 19 * mm, 22 * mm, 16 * mm]
+            else:
+                col_widths = [usable_w / max(1, col_count)] * col_count
+            ev_data: list[list[Any]] = [[Paragraph(xml_escape(str(c)), th_style) for c in cols]]
+            for r in rows[:200]:
+                ev_data.append(
+                    [
+                        Paragraph(
+                            xml_escape(str(val if val not in (None, "") else "—")),
+                            cell_right_style if (idx == col_count - 1 and str(val).endswith("%")) else cell_style,
+                        )
+                        for idx, val in enumerate(r)
+                    ]
+                )
+            ev_table = Table(ev_data, colWidths=col_widths, repeatRows=1)
+            ev_table.setStyle(TableStyle(_base_table_style()))
+            story.append(ev_table)
+        else:
+            story.append(Paragraph("No detailed technical records found in the selected reporting period.", body_style))
+
+        # ── 9. Conclusion & Model Limitations ─────────────────────────────────
+        story.extend(_section_header("09", "Conclusion and Model Limitations"))
+        conclusion_text = str(content.get("conclusion") or content.get("executive_summary") or "")
+        if conclusion_text:
+            story.append(Paragraph("Final Assessment", sub_style))
+            story.append(Paragraph(xml_escape(conclusion_text), body_style))
 
         limitations = content.get("limitations") or []
         if limitations:
-            story.append(Spacer(1, 10))
-            story.append(Paragraph("Data & Model Limitations", heading_style))
+            story.append(Paragraph("Data & Model Limitations", sub_style))
             for lim in limitations:
-                story.append(Paragraph(f"• {lim}", body_style))
+                story.append(Paragraph(f"•  {xml_escape(str(lim))}", body_style))
 
-        def _draw_footer(canvas, doc_obj):
-            canvas.saveState()
-            canvas.setFont("Helvetica", 8)
-            canvas.setFillColor(colors.HexColor("#6B6E8A"))
-            canvas.drawString(0.65 * inch, 0.42 * inch, "Cyber Black LogX — Confidential SOC Report")
-            canvas.drawRightString(7.85 * inch, 0.42 * inch, f"Page {doc_obj.page}")
-            canvas.restoreState()
-
-        doc.build(story, onFirstPage=_draw_footer, onLaterPages=_draw_footer)
+        doc.build(story, canvasmaker=_NumberedCanvas)
         filename = _safe_filename(rpt["external_report_id"], "pdf")
         return buf.getvalue(), filename

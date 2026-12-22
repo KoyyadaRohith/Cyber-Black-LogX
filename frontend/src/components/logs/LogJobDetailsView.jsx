@@ -335,20 +335,21 @@ function LogJobDetailsView({ jobId, onBack }) {
                     <th>Event</th>
                     <th>Status</th>
                     <th>Detection</th>
-                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {records.map((rec) => (
                     <tr
                       key={rec.id || rec.row_number}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => setSelectedRecord(rec)}
                       className={
                         selectedRecord?.row_number === rec.row_number
                           ? 'table-active'
                           : ''
                       }
                     >
-                      <td>
+                      <td onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
                           className="form-check-input"
@@ -388,15 +389,6 @@ function LogJobDetailsView({ jobId, onBack }) {
                         >
                           {rec.risk_level || rec.detection_status || '—'}
                         </span>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-link p-0 text-decoration-none fw-semibold"
-                          onClick={() => setSelectedRecord(rec)}
-                        >
-                          Inspect
-                        </button>
                       </td>
                     </tr>
                   ))}

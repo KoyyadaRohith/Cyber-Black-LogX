@@ -286,18 +286,6 @@ function DashboardPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-2 rounded-3"
-          onClick={() => {
-            loadOverviewData();
-            loadTimeline(timeRange);
-          }}
-          disabled={loadingOverview || loadingTimeline}
-        >
-          <RefreshCw size={14} />
-          <span>Refresh</span>
-        </button>
       </div>
 
       {errorMessage ? (

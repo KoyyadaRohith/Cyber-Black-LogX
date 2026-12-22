@@ -62,10 +62,36 @@ class AnalysisQueueService:
             job_updates.update(extra_job)
         if extra_task:
             task_updates.update(extra_task)
-        try:
-            self.repo.update_for_user(self.JOB_TABLE, job_id, user_id, job_updates)
-        except Exception:
-            logger.exception("queue_job_stage_update_failed job_id=%s stage=%s", job_id, stage)
+        for _attempt in range(3):
+            try:
+                self.repo.update_for_user(self.JOB_TABLE, job_id, user_id, job_updates)
+                break
+            except Exception as exc:
+                err_str = str(exc)
+                handled = False
+                if "PGRST204" in err_str or "42703" in err_str or "processing_stage" in err_str or "processing_warnings" in err_str:
+                    job_updates.pop("processing_stage", None)
+                    job_updates.pop("processing_warnings", None)
+                    job_updates.pop("updated_at", None)
+                    handled = True
+                if (
+                    "23514" in err_str
+                    or "log_analysis_jobs_analysis_status_check" in err_str
+                    or "check constraint" in err_str.lower()
+                ) and "analysis_status" in job_updates:
+                    st = str(job_updates["analysis_status"]).upper()
+                    if st in ("COMPLETED_WITH_WARNINGS", "PARTIALLY_FAILED"):
+                        job_updates["analysis_status"] = "COMPLETED"
+                        handled = True
+                    elif st == "QUEUED":
+                        job_updates["analysis_status"] = "PENDING"
+                        handled = True
+                    elif st == "CANCELLED":
+                        job_updates["analysis_status"] = "FAILED"
+                        handled = True
+                if not handled:
+                    logger.exception("queue_job_stage_update_failed job_id=%s stage=%s", job_id, stage)
+                    break
         try:
             self.repo.update_for_user(self.QUEUE_TABLE, task_id, user_id, task_updates)
         except Exception:

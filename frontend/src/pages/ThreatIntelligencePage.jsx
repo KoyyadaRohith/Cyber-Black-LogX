@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
@@ -184,6 +185,12 @@ function buildShortExplanation(indicator, lookup, verdict) {
 
 function ThreatIntelligencePage() {
   const { formatDateTime, settings } = useSettings();
+  const [searchParams] = useSearchParams();
+  const deepLinkLogSetId = searchParams.get('logSetId') || '';
+  const deepLinkLogSetName = searchParams.get('logSetName') || '';
+  const deepLinkIp = (searchParams.get('ip') || '').trim();
+  const deepLinkSetAppliedRef = useRef('');
+  const deepLinkIpAppliedRef = useRef('');
   const pageSize = Number(settings?.application?.table_page_size || 25);
 
   // Page 1: Log Sets state
@@ -259,6 +266,25 @@ function ThreatIntelligencePage() {
       .catch(() => {});
   }, [selectedLogSet?.id, indicators.length]);
 
+  useEffect(() => {
+    if (!deepLinkLogSetId) return;
+    const key = `${deepLinkLogSetId}|${deepLinkIp}`;
+    if (deepLinkSetAppliedRef.current === key) return;
+    const match = logSets.find((ls) => String(ls.id) === String(deepLinkLogSetId));
+    if (match) {
+      deepLinkSetAppliedRef.current = key;
+      setSelectedLogSet(match);
+      setSelectedIpIndex(null);
+    } else if (!loadingLogSets) {
+      deepLinkSetAppliedRef.current = key;
+      setSelectedLogSet({
+        id: deepLinkLogSetId,
+        name: deepLinkLogSetName || 'Log Set',
+      });
+      setSelectedIpIndex(null);
+    }
+  }, [deepLinkLogSetId, deepLinkLogSetName, deepLinkIp, logSets, loadingLogSets]);
+
   const loadIndicators = useCallback(async () => {
     if (!selectedLogSet?.id) {
       setIndicators([]);
@@ -316,7 +342,31 @@ function ThreatIntelligencePage() {
         String(a.ip_address || '').localeCompare(String(b.ip_address || ''))
       );
     }
-    return list;
+    const verdictRank = {
+      Malicious: 0,
+      Suspicious: 1,
+      'Low Risk': 2,
+      Unknown: 3,
+    };
+    const scopeRank = (ind) => {
+      const sk = getIpStatusKey(ind);
+      if (sk === 'COMPLETED' || sk === 'PARTIAL') return 0;
+      if (sk === 'SKIPPED_PRIVATE_IP' || sk === 'SKIPPED_RESERVED_IP') return 2;
+      return 1;
+    };
+    return [...list].sort((a, b) => {
+      const srDiff = scopeRank(a) - scopeRank(b);
+      if (srDiff !== 0) return srDiff;
+      const vrDiff =
+        (verdictRank[getOverallVerdict(a.lookup)] ?? 3) -
+        (verdictRank[getOverallVerdict(b.lookup)] ?? 3);
+      if (vrDiff !== 0) return vrDiff;
+      const abDiff =
+        Number(b.lookup?.ab_confidence_score ?? -1) -
+        Number(a.lookup?.ab_confidence_score ?? -1);
+      if (abDiff !== 0) return abDiff;
+      return String(a.ip_address || '').localeCompare(String(b.ip_address || ''));
+    });
   }, [indicators, debouncedIpSearch, ipStatusFilter, verdictFilter, ipSortOrder]);
 
   const pagedIndicators = useMemo(
@@ -324,6 +374,20 @@ function ThreatIntelligencePage() {
     [filteredIndicators, ipPage, pageSize]
   );
   const totalIpPages = Math.max(1, Math.ceil(filteredIndicators.length / pageSize));
+
+  useEffect(() => {
+    if (!deepLinkIp || !selectedLogSet || loadingIndicators) return;
+    if (String(selectedLogSet.id) !== String(deepLinkLogSetId)) return;
+    const key = `${deepLinkLogSetId}|${deepLinkIp}`;
+    if (deepLinkIpAppliedRef.current === key) return;
+    const idx = filteredIndicators.findIndex(
+      (item) => String(item.ip_address || '').trim() === deepLinkIp
+    );
+    if (idx >= 0) {
+      deepLinkIpAppliedRef.current = key;
+      setSelectedIpIndex(idx);
+    }
+  }, [deepLinkIp, deepLinkLogSetId, selectedLogSet, loadingIndicators, filteredIndicators]);
 
   const selectedIndicator =
     selectedIpIndex !== null && filteredIndicators[selectedIpIndex]
@@ -556,11 +620,11 @@ function ThreatIntelligencePage() {
               render: (r) => Number(r.total_logs || 0).toLocaleString(),
             },
             {
-              key: 'suspicious_logs',
-              label: 'Suspicious Logs',
+              key: 'malicious_ip_count',
+              label: 'Malicious IPs',
               render: (r) => (
                 <span className="fw-semibold text-danger">
-                  {Number(r.suspicious_logs || 0).toLocaleString()}
+                  {Number(r.malicious_ip_count ?? 0).toLocaleString()}
                 </span>
               ),
             },
@@ -756,6 +820,128 @@ function ThreatIntelligencePage() {
               ) : null}
             </div>
           </div>
+
+          {!selectedIndicator.is_public ? (
+            <div className="cbl-dash-card">
+              <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 pb-2 border-bottom">
+                <div>
+                  <h3 className="h6 fw-bold mb-0">Internal Network Classification &amp; Activity Evidence</h3>
+                  <div className="small text-secondary">
+                    Associated Log Set: <span className="fw-semibold">{selectedLogSet?.name || '—'}</span>
+                  </div>
+                </div>
+                <span className="badge bg-light text-dark border">
+                  {selectedIndicator.validation_status || 'SKIPPED_PRIVATE_IP'}
+                </span>
+              </div>
+
+              <div className="row g-3 mb-3 small">
+                <div className="col-12 col-md-4">
+                  <div className="p-3 rounded-3 bg-light border h-100">
+                    <div className="text-secondary fw-semibold">IP Category</div>
+                    <div className="fw-bold mt-1">
+                      {selectedIndicator.category_label || 'PRIVATE / INTERNAL'}
+                    </div>
+                  </div>
+                </div>
+                <div className="col-12 col-md-4">
+                  <div className="p-3 rounded-3 bg-light border h-100">
+                    <div className="text-secondary fw-semibold">External Reputation</div>
+                    <div className="fw-bold mt-1">NOT ASSESSED</div>
+                    <div className="text-secondary mt-1">
+                      Excluded from VirusTotal &amp; AbuseIPDB (N/A ≠ zero risk).
+                    </div>
+                  </div>
+                </div>
+                <div className="col-12 col-md-4">
+                  <div className="p-3 rounded-3 bg-light border h-100">
+                    <div className="text-secondary fw-semibold">Internal Activity Risk</div>
+                    <div className="fw-bold mt-1">
+                      {selectedIndicator.internal_activity?.internal_risk_level || 'NO OBSERVED ACTIVITY'}
+                    </div>
+                    <div className="text-secondary mt-1">
+                      Derived strictly from persisted log &amp; detection alerts.
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {selectedIndicator.internal_activity ? (
+                <>
+                  <div className="row g-3 mb-3 small">
+                    <div className="col-6 col-md-3">
+                      <div className="text-secondary">Observed Events</div>
+                      <div className="fw-bold">{selectedIndicator.internal_activity.total_events}</div>
+                    </div>
+                    <div className="col-6 col-md-3">
+                      <div className="text-secondary">Failed / Blocked</div>
+                      <div className="fw-bold">{selectedIndicator.internal_activity.failed_logins}</div>
+                    </div>
+                    <div className="col-6 col-md-3">
+                      <div className="text-secondary">Suspicious Successes</div>
+                      <div className="fw-bold">
+                        {selectedIndicator.internal_activity.suspicious_successful_logins}
+                      </div>
+                    </div>
+                    <div className="col-6 col-md-3">
+                      <div className="text-secondary">Related Incidents</div>
+                      <div className="fw-bold">
+                        {selectedIndicator.internal_activity.related_incidents_count}
+                      </div>
+                    </div>
+                  </div>
+
+                  {selectedIndicator.internal_activity.findings?.length ? (
+                    <div className="mb-3 small">
+                      <div className="fw-semibold mb-1">Observed Internal Findings</div>
+                      <ul className="mb-0 ps-3 text-secondary">
+                        {selectedIndicator.internal_activity.findings.map((f, i) => (
+                          <li key={i}>{f}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+
+                  {selectedIndicator.internal_activity.related_alerts?.length ? (
+                    <div className="table-responsive">
+                      <table className="cbl-dash-table">
+                        <thead>
+                          <tr>
+                            <th>Alert ID</th>
+                            <th>Record ID</th>
+                            <th>Risk Level</th>
+                            <th>Status</th>
+                            <th>Categories</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedIndicator.internal_activity.related_alerts.map((al) => (
+                            <tr key={al.id || al.alert_id}>
+                              <td className="text-nowrap fw-semibold">{al.alert_id}</td>
+                              <td className="text-nowrap">{al.record_id || '—'}</td>
+                              <td>
+                                <span className="badge bg-light text-dark border">{al.risk_level}</span>
+                              </td>
+                              <td>{al.detection_status}</td>
+                              <td>{(al.categories || []).join(', ') || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="text-secondary small mb-0">
+                      No detection alerts reference this IP in {selectedLogSet?.name || 'this Log Set'}.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-secondary small mb-0">
+                  No internal activity records were found for this IP in {selectedLogSet?.name || 'this Log Set'}.
+                </p>
+              )}
+            </div>
+          ) : null}
 
           {/* Section B: Two Equal Side-by-Side Provider Cards */}
           <div className="row g-3">
@@ -1028,16 +1214,6 @@ function ThreatIntelligencePage() {
                 <option value="ab_desc">Highest AbuseIPDB %</option>
                 <option value="ip_asc">IP Address (A-Z)</option>
               </select>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-                onClick={loadIndicators}
-                disabled={loadingIndicators}
-              >
-                <RefreshCw size={14} />
-                <span>Refresh</span>
-              </button>
             </div>
           </div>
 
@@ -1068,10 +1244,10 @@ function ThreatIntelligencePage() {
                   <thead>
                     <tr>
                       <th>IP Address</th>
-                      <th>VirusTotal</th>
-                      <th>AbuseIPDB</th>
+                      <th>IP Category</th>
                       <th>Overall Verdict</th>
-                      <th>Status</th>
+                      <th>Confidence</th>
+                      <th>Lookup Status</th>
                       <th>Action</th>
                     </tr>
                   </thead>
@@ -1080,6 +1256,18 @@ function ThreatIntelligencePage() {
                       const verdict = getOverallVerdict(ind.lookup);
                       const statusLabel = getIpStatusLabel(ind);
                       const statusKey = getIpStatusKey(ind);
+                      const isPublicIp = Boolean(ind.is_public);
+                      const catLabel =
+                        ind.category_label || (isPublicIp ? 'PUBLIC' : 'PRIVATE / INTERNAL');
+                      const overallDisplay = isPublicIp
+                        ? verdict
+                        : ind.overall_classification ||
+                          (ind.ip_category === 'PRIVATE_INTERNAL'
+                            ? 'INTERNAL NETWORK'
+                            : catLabel);
+                      const confidenceDisplay = isPublicIp
+                        ? ind.confidence || formatAbuseConfidenceSummary(ind.lookup)
+                        : 'NOT ASSESSED';
                       return (
                         <tr
                           key={ind.ip_address}
@@ -1087,13 +1275,13 @@ function ThreatIntelligencePage() {
                           onClick={() => handleViewIp(ind)}
                         >
                           <td className="fw-semibold text-nowrap">{ind.ip_address}</td>
-                          <td className="text-nowrap">{formatVirusTotalSummary(ind.lookup)}</td>
-                          <td className="text-nowrap">
-                            {formatAbuseConfidenceSummary(ind.lookup)}
-                          </td>
+                          <td className="text-nowrap small">{catLabel}</td>
                           <td>
-                            <span className={getSubtleVerdictPillClass(verdict)}>{verdict}</span>
+                            <span className={getSubtleVerdictPillClass(verdict)}>
+                              {overallDisplay}
+                            </span>
                           </td>
+                          <td className="text-nowrap small">{confidenceDisplay}</td>
                           <td>
                             <span className={getLogSetStatusPillClass(statusKey)}>
                               {statusLabel}
@@ -1108,7 +1296,7 @@ function ThreatIntelligencePage() {
                                 handleViewIp(ind);
                               }}
                             >
-                              View Details
+                              View
                             </button>
                           </td>
                         </tr>

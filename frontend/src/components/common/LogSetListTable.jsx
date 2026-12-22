@@ -1,4 +1,4 @@
-import { RefreshCw, Search } from 'lucide-react';
+import { Search } from 'lucide-react';
 
 function LogSetListTable({
   title = 'Log Sets',
@@ -70,16 +70,6 @@ function LogSetListTable({
             <option value="newest">Newest First</option>
             <option value="oldest">Oldest First</option>
           </select>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-            onClick={() => onRefresh?.()}
-            disabled={loading}
-          >
-            <RefreshCw size={14} />
-            <span>Refresh</span>
-          </button>
         </div>
       </div>
 
