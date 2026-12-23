@@ -2,7 +2,6 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
-  Bell,
   ChevronDown,
   FileBarChart,
   FileSearch,
@@ -76,11 +75,9 @@ function DashboardLayout({ children }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [pendingAlertsCount, setPendingAlertsCount] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
   const searchInputRef = useRef(null);
-  const notificationsRef = useRef(null);
   const profileMenuRef = useRef(null);
 
   const displayName =
@@ -102,7 +99,6 @@ function DashboardLayout({ children }) {
 
   useEffect(() => {
     setMobileMenuOpen(false);
-    setNotificationsOpen(false);
     setProfileMenuOpen(false);
   }, [location.pathname]);
 
@@ -112,7 +108,6 @@ function DashboardLayout({ children }) {
         event.preventDefault();
         searchInputRef.current?.focus();
       } else if (event.key === 'Escape') {
-        setNotificationsOpen(false);
         setProfileMenuOpen(false);
         setMobileMenuOpen(false);
       }
@@ -123,12 +118,6 @@ function DashboardLayout({ children }) {
 
   useEffect(() => {
     const handleClickOutside = (event) => {
-      if (
-        notificationsRef.current &&
-        !notificationsRef.current.contains(event.target)
-      ) {
-        setNotificationsOpen(false);
-      }
       if (
         profileMenuRef.current &&
         !profileMenuRef.current.contains(event.target)
@@ -148,7 +137,6 @@ function DashboardLayout({ children }) {
   const isCompactDensity = settings?.appearance?.density === 'compact';
   const isReducedMotion = Boolean(settings?.appearance?.reduced_motion);
   const isSidebarCollapsed = Boolean(settings?.appearance?.sidebar_collapsed);
-  const inAppNotificationsEnabled = settings?.notifications?.in_app_enabled !== false;
 
   const handleToggleSidebarCollapse = async () => {
     try {
@@ -259,59 +247,12 @@ function DashboardLayout({ children }) {
             </div>
 
             <div className="cbl-dash-topbar-right">
-              <div className="cbl-dash-popover-anchor" ref={notificationsRef}>
-                <button
-                  type="button"
-                  className="cbl-dash-icon-btn"
-                  onClick={() => {
-                    setNotificationsOpen((prev) => !prev);
-                    setProfileMenuOpen(false);
-                  }}
-                  aria-label="Security notifications"
-                  aria-expanded={notificationsOpen}
-                >
-                  <Bell size={18} />
-                  {inAppNotificationsEnabled && pendingAlertsCount > 0 ? (
-                    <span className="cbl-dash-notif-badge">
-                      {pendingAlertsCount > 99 ? '99+' : pendingAlertsCount}
-                    </span>
-                  ) : null}
-                </button>
-
-                {notificationsOpen ? (
-                  <div className="cbl-dash-dropdown cbl-dash-notif-dropdown">
-                    <div className="cbl-dash-dropdown-header">
-                      Security Notifications
-                    </div>
-                    <div className="cbl-dash-dropdown-body">
-                      {!inAppNotificationsEnabled ? (
-                        <p className="mb-0 small text-secondary">
-                          In-app notifications are currently muted in{' '}
-                          <Link to="/settings">Settings</Link>.
-                        </p>
-                      ) : pendingAlertsCount > 0 ? (
-                        <p className="mb-0 small text-secondary">
-                          You have <strong>{pendingAlertsCount}</strong> pending
-                          detection alert{pendingAlertsCount === 1 ? '' : 's'}{' '}
-                          awaiting analyst review.
-                        </p>
-                      ) : (
-                        <p className="mb-0 small text-secondary">
-                          No unread security alerts right now.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-
               <div className="cbl-dash-popover-anchor" ref={profileMenuRef}>
                 <button
                   type="button"
                   className="cbl-dash-profile-trigger"
                   onClick={() => {
                     setProfileMenuOpen((prev) => !prev);
-                    setNotificationsOpen(false);
                   }}
                   aria-expanded={profileMenuOpen}
                   aria-label="Analyst profile menu"
