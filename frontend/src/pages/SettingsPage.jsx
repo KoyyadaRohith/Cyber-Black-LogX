@@ -345,17 +345,6 @@ function SettingsPage() {
             Configure your workspace preferences, appearance, notifications, and account security.
           </p>
         </div>
-        {isPersistedTab ? (
-          <button
-            type="button"
-            className="btn btn-primary btn-sm d-inline-flex align-items-center gap-2 px-3 py-2 rounded-3 cbl-log-upload-btn"
-            onClick={() => handleSaveSection(activeTab)}
-            disabled={saving || resetting || loading}
-          >
-            <Save size={14} />
-            <span>{saving ? 'Saving...' : 'Save Changes'}</span>
-          </button>
-        ) : null}
       </div>
 
       {statusMsg ? (
